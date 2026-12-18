@@ -24,7 +24,7 @@
     desktopInfo: {},         // key -> specs/region/expiry (from /api/desktop-info)
     desktopInfoSnap: '',
     detailKey: null,         // 当前打开的账号详情 key
-    todayStats: { success: 0, failure: 0, failure_accounts: [] }, // 当日保活成功/失败次数及失败账号明细
+    todayStats: { success: 0, failure: 0, success_accounts: [], failure_accounts: [] }, // 当日保活成功/失败次数及账号明细
     todayStatsSnap: '',
     cardOrder: [],           // 卡片顺序（edition:id 列表，后端持久化）
     cardOrderSnap: '',
@@ -133,7 +133,7 @@
     state.desktopInfo = {};
     state.desktopInfoSnap = '';
     state.detailKey = null;
-    state.todayStats = { success: 0, failure: 0, failure_accounts: [] };
+    state.todayStats = { success: 0, failure: 0, success_accounts: [], failure_accounts: [] };
     state.todayStatsSnap = '';
     state.cardOrder = [];
     state.cardOrderSnap = '';
@@ -174,13 +174,17 @@
       }
     }
     if (ts && ts.ok) {
+      const successAccounts = Array.isArray(ts.success_accounts) ? ts.success_accounts : [];
       const failureAccounts = Array.isArray(ts.failure_accounts) ? ts.failure_accounts : [];
-      const snap = JSON.stringify({ s: ts.success, f: ts.failure, d: ts.date, fa: failureAccounts });
+      const snap = JSON.stringify({
+        s: ts.success, f: ts.failure, d: ts.date, sa: successAccounts, fa: failureAccounts,
+      });
       if (snap !== state.todayStatsSnap) {
         state.todayStatsSnap = snap;
         state.todayStats = {
           success: Number(ts.success) || 0,
           failure: Number(ts.failure) || 0,
+          success_accounts: successAccounts,
           failure_accounts: failureAccounts,
         };
         requestRender();
@@ -540,7 +544,7 @@
       `<span class="stat-chip">账号 <b>${total}</b></span>` +
       `<span class="stat-chip">已登录 <b>${logged}</b></span>` +
       `<span class="stat-chip green">保活运行 <b>${running}</b></span>` +
-      `<span class="stat-chip" title="今日桌面保活成功次数">今日成功 <b>${ts.success || 0}</b></span>` +
+      `<button type="button" class="stat-chip green clickable" data-global="successes" title="点击查看今日保活成功的账号">今日成功 <b>${ts.success || 0}</b></button>` +
       `<button type="button" class="stat-chip red clickable" data-global="failures" title="点击查看今日保活失败的账号">今日失败 <b>${ts.failure || 0}</b></button>` +
       `<span class="stat-chip">公众版 <b>${pub}</b></span>` +
       `<span class="stat-chip">政企版 <b>${ent}</b></span>`;
@@ -590,22 +594,28 @@
     if (state.detailKey) renderDetail();
     const fm = $('#mFailures');
     if (fm && !fm.hidden) renderFailures();
+    const sm = $('#mSuccesses');
+    if (sm && !sm.hidden) renderSuccesses();
   }
 
-  function renderFailures() {
-    const body = $('#failuresBody');
+  function renderStatAccounts(kind) {
+    const isSuccess = kind === 'success';
+    const body = $(isSuccess ? '#successesBody' : '#failuresBody');
     if (!body) return;
-    const ts = state.todayStats || { success: 0, failure: 0, failure_accounts: [] };
-    const list = Array.isArray(ts.failure_accounts) ? ts.failure_accounts : [];
-    const total = Number(ts.failure) || 0;
+    const ts = state.todayStats || { success: 0, failure: 0, success_accounts: [], failure_accounts: [] };
+    const listKey = isSuccess ? 'success_accounts' : 'failure_accounts';
+    const totalKey = isSuccess ? 'success' : 'failure';
+    const list = Array.isArray(ts[listKey]) ? ts[listKey] : [];
+    const total = Number(ts[totalKey]) || 0;
+    const word = isSuccess ? '成功' : '失败';
     if (!list.length) {
       body.innerHTML = `<div class="failures-empty">${total > 0
-        ? '今日累计有保活失败次数，但这台服务器尚未记录到具体账号明细（升级前的失败记录无法回溯）。'
-        : '今日暂无账号保活失败记录。'}</div>`;
+        ? `今日累计有保活${word}次数，但这台服务器尚未记录到具体账号明细（升级前的记录无法回溯）。`
+        : `今日暂无账号保活${word}记录。`}</div>`;
       return;
     }
     body.innerHTML =
-      `<div class="failures-summary">今日累计失败 <b>${total}</b> 次，涉及 <b>${list.length}</b> 个账号</div>` +
+      `<div class="failures-summary">今日累计${word} <b>${total}</b> 次，涉及 <b>${list.length}</b> 个账号</div>` +
       `<div class="failure-list">` + list.map((item) => {
         const key = item.key || `${item.edition || ''}:${item.id || ''}`;
         const acc = findAccByKey(key);
@@ -616,8 +626,12 @@
         const cloud = (acc && acc.cloud_username) || item.cloud_username || '';
         const count = Number(item.count) || 0;
         const lastTime = item.last_time || '';
+        const lastResult = item.last_result || '';
         const lastError = item.last_error || '';
         const sub = [username, cloud].filter(Boolean).join(' · ');
+        const detail = isSuccess
+          ? (lastResult ? `<div class="success-result">运行时长：${esc(lastResult)}</div>` : '')
+          : (lastError ? `<div class="failure-err">${esc(lastError)}</div>` : '');
         return `<div class="failure-item">
           <div class="failure-head">
             <div class="card-title">
@@ -626,25 +640,35 @@
             </div>
             <div class="failure-meta">
               <span class="badge ${ed.badge}">${esc(ed.label)}</span>
-              <span class="failure-count">失败 ${count} 次</span>
+              <span class="${isSuccess ? 'success-count' : 'failure-count'}">${word} ${count} 次</span>
             </div>
           </div>
           <div class="failure-detail">
-            <span>最后失败：${esc(lastTime || '—')}</span>
-            ${lastError ? `<div class="failure-err">${esc(lastError)}</div>` : ''}
+            <span>最后${word}：${esc(lastTime || '—')}</span>
+            ${detail}
           </div>
         </div>`;
       }).join('') + `</div>`;
   }
 
-  function openFailures() {
+  function renderFailures() { renderStatAccounts('failure'); }
+  function renderSuccesses() { renderStatAccounts('success'); }
+
+  function openStatAccounts(kind) {
+    const isSuccess = kind === 'success';
+    const modalId = isSuccess ? 'mSuccesses' : 'mFailures';
+    const render = isSuccess ? renderSuccesses : renderFailures;
     closeDetailIfOpen();
-    renderFailures();
-    openModal('mFailures');
+    render();
+    openModal(modalId);
     refreshAccounts().then(() => {
-      if ($('#mFailures') && !$('#mFailures').hidden) renderFailures();
+      const m = $('#' + modalId);
+      if (m && !m.hidden) render();
     }).catch(() => {});
   }
+
+  function openFailures() { openStatAccounts('failure'); }
+  function openSuccesses() { openStatAccounts('success'); }
 
   // ---------------------------------------------------------------- 模态框
   function openModal(id) { $('#' + id).hidden = false; }
@@ -672,6 +696,7 @@
     const act = g.dataset.global;
     if (act === 'add') openAdd();
     if (act === 'notify') openNotify();
+    if (act === 'successes') openSuccesses();
     if (act === 'failures') openFailures();
     if (act === 'pwd') {
       closeDetailIfOpen();

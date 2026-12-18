@@ -565,7 +565,7 @@ class KeepaliveManager:
             if heart_ok is not None:
                 self._last_heart_ok = heart_ok
         try:
-            ka_stats.record("success")
+            ka_stats.record("success", self._stats_account_info(), detail=str(uptime or ""))
         except Exception:
             pass
 

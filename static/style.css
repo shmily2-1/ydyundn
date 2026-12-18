@@ -474,8 +474,10 @@ button, input, select { font: inherit; color: inherit; }
 .failure-item .user { color: #64748b; font-size: 12px; margin-top: 2px; word-break: break-word; }
 .failure-meta { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .failure-count { color: var(--red); font-weight: 600; font-size: 13px; }
+.success-count { color: var(--green); font-weight: 600; font-size: 13px; }
 .failure-detail { margin-top: 7px; font-size: 12px; color: #64748b; }
 .failure-err { margin-top: 4px; color: #b91c1c; word-break: break-word; line-height: 1.45; }
+.success-result { margin-top: 4px; color: #047857; word-break: break-word; line-height: 1.45; }
 
 /* ------------------------------------------------------------------ 日志框 + 滚动条 */
 .logbox {

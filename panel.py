@@ -717,7 +717,7 @@ class EntAccount:
                         }
                     )
                 self.log("INFO", f"[{rnd}] 保活成功: {uptime}")
-                _ka_stats_record("success")
+                _ka_stats_record("success", self._ka_stats_account(), detail=str(uptime))
             except Exception as e:
                 err = _err_text(e)
                 with self._lock:
@@ -743,7 +743,7 @@ class EntAccount:
                                     }
                                 )
                             self.log("INFO", f"[{rnd}] 保活成功: {uptime}")
-                            _ka_stats_record("success")
+                            _ka_stats_record("success", self._ka_stats_account(), detail=str(uptime))
                         except Exception as e2:
                             err2 = _err_text(e2)
                             with self._lock:
@@ -1424,13 +1424,20 @@ def _ka_stats_safe_error(msg) -> str:
 
 def _ka_stats_normalize(d: dict, today: str) -> dict:
     if d.get("date") != today:
-        return {"date": today, "success": 0, "failure": 0, "failure_accounts": {}}
-    if not isinstance(d.get("failure_accounts"), dict):
-        d["failure_accounts"] = {}
+        return {
+            "date": today,
+            "success": 0,
+            "failure": 0,
+            "success_accounts": {},
+            "failure_accounts": {},
+        }
+    for field in ("success_accounts", "failure_accounts"):
+        if not isinstance(d.get(field), dict):
+            d[field] = {}
     return d
 
 
-def _ka_stats_record(kind: str, account=None, error: str = "") -> dict:
+def _ka_stats_record(kind: str, account=None, error: str = "", detail: str = "") -> dict:
     with _ka_stats_lock:
         today = _ka_stats_today()
         d = _ka_stats_normalize(_ka_stats_load_raw(), today)
@@ -1438,14 +1445,16 @@ def _ka_stats_record(kind: str, account=None, error: str = "") -> dict:
             d["success"] = int(d.get("success") or 0) + 1
         elif kind == "failure":
             d["failure"] = int(d.get("failure") or 0) + 1
+        if kind in ("success", "failure"):
             acct = account if isinstance(account, dict) else None
             key = str((acct or {}).get("key") or "").strip()
             if acct and key:
-                fa = d.setdefault("failure_accounts", {})
-                if not isinstance(fa, dict):
-                    fa = {}
-                    d["failure_accounts"] = fa
-                prev = fa.get(key) if isinstance(fa.get(key), dict) else {}
+                field = "success_accounts" if kind == "success" else "failure_accounts"
+                bucket = d.setdefault(field, {})
+                if not isinstance(bucket, dict):
+                    bucket = {}
+                    d[field] = bucket
+                prev = bucket.get(key) if isinstance(bucket.get(key), dict) else {}
                 item = dict(prev)
                 item.update({
                     "key": key,
@@ -1455,10 +1464,13 @@ def _ka_stats_record(kind: str, account=None, error: str = "") -> dict:
                     "username": str(acct.get("username") or prev.get("username") or ""),
                     "cloud_username": str(acct.get("cloud_username") or prev.get("cloud_username") or ""),
                     "count": int(prev.get("count") or 0) + 1,
-                    "last_error": _ka_stats_safe_error(error) or str(prev.get("last_error") or ""),
                     "last_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 })
-                fa[key] = item
+                if kind == "success":
+                    item["last_result"] = _ka_stats_safe_error(detail) or str(prev.get("last_result") or "")
+                else:
+                    item["last_error"] = _ka_stats_safe_error(error) or str(prev.get("last_error") or "")
+                bucket[key] = item
         d["date"] = today
         try:
             _atomic_write_json(KA_STATS_FILE, d)
@@ -1467,12 +1479,12 @@ def _ka_stats_record(kind: str, account=None, error: str = "") -> dict:
         return dict(d)
 
 
-def _ka_stats_failure_accounts(d: dict) -> list[dict]:
-    fa = d.get("failure_accounts")
-    if not isinstance(fa, dict):
+def _ka_stats_accounts_list(d: dict, field: str) -> list[dict]:
+    bucket = d.get(field)
+    if not isinstance(bucket, dict):
         return []
     out = []
-    for item in fa.values():
+    for item in bucket.values():
         if isinstance(item, dict) and item.get("key"):
             out.append(dict(item))
     out.sort(key=lambda x: (int(x.get("count") or 0), str(x.get("last_time") or "")), reverse=True)
@@ -1487,7 +1499,8 @@ def _ka_stats_snapshot() -> dict:
             "date": today,
             "success": int(d.get("success") or 0),
             "failure": int(d.get("failure") or 0),
-            "failure_accounts": _ka_stats_failure_accounts(d),
+            "success_accounts": _ka_stats_accounts_list(d, "success_accounts"),
+            "failure_accounts": _ka_stats_accounts_list(d, "failure_accounts"),
         }
 
 
@@ -1796,33 +1809,46 @@ def api_card_order_set():
 @require_auth
 def api_panel_today_stats():
     ent = _ka_stats_snapshot()
-    pub = {"date": ent["date"], "success": 0, "failure": 0, "failure_accounts": []}
+    pub = {
+        "date": ent["date"],
+        "success": 0,
+        "failure": 0,
+        "success_accounts": [],
+        "failure_accounts": [],
+    }
     headers = {"Authorization": f"Bearer {PUBLIC_TOKEN}"} if PUBLIC_TOKEN else {}
     try:
         r = requests.get(f"{PUBLIC_BASE}/api/ka-stats", headers=headers, timeout=5)
         if r.status_code == 200:
             d = r.json()
             if isinstance(d, dict):
-                pub_accounts = d.get("failure_accounts")
+                pub_success = d.get("success_accounts")
+                pub_failure = d.get("failure_accounts")
                 pub = {
                     "date": str(d.get("date") or ent["date"]),
                     "success": int(d.get("success") or 0),
                     "failure": int(d.get("failure") or 0),
-                    "failure_accounts": pub_accounts if isinstance(pub_accounts, list) else [],
+                    "success_accounts": pub_success if isinstance(pub_success, list) else [],
+                    "failure_accounts": pub_failure if isinstance(pub_failure, list) else [],
                 }
     except Exception:
         pass
-    failure_accounts = []
-    for item in list(ent.get("failure_accounts") or []) + list(pub.get("failure_accounts") or []):
-        if isinstance(item, dict) and item.get("key"):
-            failure_accounts.append(item)
-    failure_accounts.sort(key=lambda x: (int(x.get("count") or 0), str(x.get("last_time") or "")), reverse=True)
+
+    def _merge_accounts(field: str) -> list[dict]:
+        merged = []
+        for item in list(ent.get(field) or []) + list(pub.get(field) or []):
+            if isinstance(item, dict) and item.get("key"):
+                merged.append(item)
+        merged.sort(key=lambda x: (int(x.get("count") or 0), str(x.get("last_time") or "")), reverse=True)
+        return merged
+
     return jsonify({
         "ok": True,
         "date": ent["date"],
         "success": int(ent.get("success") or 0) + int(pub.get("success") or 0),
         "failure": int(ent.get("failure") or 0) + int(pub.get("failure") or 0),
-        "failure_accounts": failure_accounts,
+        "success_accounts": _merge_accounts("success_accounts"),
+        "failure_accounts": _merge_accounts("failure_accounts"),
         "enterprise": ent,
         "public": pub,
     })
