@@ -19,6 +19,7 @@
   - 通知总开关与 Webhook 在面板「通知与日志」中配置
 - 日志自动清空：默认每 7 天清空一次全部账号日志，周期可自定义（1–365 天）
 - 保活间隔支持按分钟设置（最小 1 分钟）
+- 政企版登录态自动维护：token 临近有效期时提前主动刷新登录态，避免每 30 分钟因 token 过期产生一次失败记录；若仍遇到失效，则自动重新登录并立即重试保活作为兜底
 - 白色主题，自适应布局
 
 ## 目录结构
@@ -59,6 +60,9 @@ ECLOUD_PANEL_HOST=0.0.0.0
 ECLOUD_PANEL_PORT=8088
 # 通知消息中附带的面板地址（可选，默认 http://127.0.0.1:8088）
 ECLOUD_PANEL_URL=http://your-server:8088
+# 政企版 token 有效期与提前刷新余量（秒，可选，默认 1800 / 120）
+ECLOUD_ENT_TOKEN_TTL_SECONDS=1800
+ECLOUD_ENT_TOKEN_REFRESH_MARGIN_SECONDS=120
 ```
 
 `/opt/ecloud-panel/data/public.env`：

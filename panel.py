@@ -189,6 +189,20 @@ def _token_maybe_expired(err) -> bool:
     return any(h in msg for h in ["token", "失效", "未登录", "expire", "401", "授权", "过期", "登录"])
 
 
+def _ent_token_ttl_seconds() -> float:
+    try:
+        return max(10.0, float(os.environ.get("ECLOUD_ENT_TOKEN_TTL_SECONDS", "1800") or 1800))
+    except (TypeError, ValueError):
+        return 1800.0
+
+
+def _ent_token_refresh_margin_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get("ECLOUD_ENT_TOKEN_REFRESH_MARGIN_SECONDS", "120") or 120))
+    except (TypeError, ValueError):
+        return 120.0
+
+
 def _err_text(err) -> str:
     return getattr(err, "message", None) or str(err) or err.__class__.__name__
 
@@ -347,6 +361,7 @@ class EntAccount:
         token = token.strip()
         with self._lock:
             self._meta["access_token"] = token
+            self._meta["token_issued_at"] = time.time()
             self._meta["updated_at"] = _now_iso()
             self.mgr.save()
             if self._http is not None:
@@ -575,6 +590,7 @@ class EntAccount:
         with self._lock:
             u = str(self._meta.get("username") or "").strip()
             p = str(self._meta.get("password") or "")
+            old_tok = str(self._meta.get("access_token") or "").strip()
         if not u or not p:
             return None
         r = self.login(u, p)
@@ -582,6 +598,12 @@ class EntAccount:
             with self._lock:
                 tok = str(self._meta.get("access_token") or "").strip()
             return tok or None
+        # 登录失败时 login() 已清掉 HTTP 客户端上的 token，恢复旧 token，避免后续请求处于无 token 状态
+        if old_tok:
+            try:
+                self.get_http().set_token(old_tok)
+            except Exception:
+                pass
         return None
 
     # ------------------------------------------------------------------ desktops
@@ -697,10 +719,42 @@ class EntAccount:
                 "cloud_username": str(m.get("cloud_username") or ""),
             }
 
+    def _refresh_token_if_needed(self, interval: float) -> None:
+        now = time.time()
+        with self._lock:
+            issued = float(self._meta.get("token_issued_at") or 0)
+        ttl = _ent_token_ttl_seconds()
+        margin = _ent_token_refresh_margin_seconds()
+        try:
+            iv = max(0.0, float(interval or 0))
+        except (TypeError, ValueError):
+            iv = 300.0
+        due = issued <= 0 or (now - issued) + iv >= ttl - margin
+        if not due:
+            return
+        if issued <= 0:
+            self.log("INFO", "尚未记录 token 签发时间，主动重新登录刷新登录态")
+        else:
+            self.log("INFO", f"token 已使用约 {max(0, int((now - issued) // 60))} 分钟，临近有效期，主动刷新登录态")
+        tok = self.relogin()
+        if tok:
+            self.log("INFO", "token 主动刷新成功")
+        else:
+            self.log("WARN", "token 主动刷新失败，保留现有登录态继续尝试")
+            if issued <= 0:
+                with self._lock:
+                    self._meta["token_issued_at"] = now
+                    self._meta["updated_at"] = _now_iso()
+                    self.mgr.save()
+
     def _ka_loop(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
         http = self.get_http()
         session = _ENT["desktop_session"].DesktopSession(http, inst, mid)
         while not stop_ev.is_set():
+            try:
+                self._refresh_token_if_needed(interval)
+            except Exception as e:
+                self.log("WARN", f"token 自动刷新检查失败: {_err_text(e)}")
             with self._lock:
                 self._ka["rounds"] = int(self._ka.get("rounds") or 0) + 1
                 rnd = self._ka["rounds"]
