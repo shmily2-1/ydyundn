@@ -1,0 +1,17 @@
+[Unit]
+Description=Ecloud Public Edition Backend (1936-zero/ecloud-cmsszte-alive)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ecloud-panel/vendor/public
+EnvironmentFile=/opt/ecloud-panel/data/public.env
+ExecStart=/opt/ecloud-panel/.venv/bin/python main.py web --host 127.0.0.1 --port 18081
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

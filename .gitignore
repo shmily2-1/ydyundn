@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Runtime data / secrets
+/data/
+panel_secret
+*.env
+*.plain
+*.jsonl
+cookie.txt
+vendor/public/data/ka_stats.json
+vendor/public/data/login_rate_limit.json
+
+# Local helpers / screenshots
+patch_*.py
+fix_alert_block.py
+ui_test.py
+upload_v2.py
+ui-*.png
+*.log
+.DS_Store

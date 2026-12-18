@@ -1,0 +1,79 @@
+# 移动云电脑保活面板（统一二开版）
+
+统一管理 **移动云电脑 公众版（ecloud）** 与 **政企版（V3.8.2）** 多账号的 Web 保活面板。
+
+## 功能
+
+- 公众版 / 政企版多账号统一管理，管理密码登录（签名 Cookie 会话）
+- 多账号卡片：账号、状态、配置、上次保活时间、到期日期、保活间隔；
+  点击卡片进入详情查看完整信息与操作，支持查看/刷新桌面、短信登录/重新登录、
+  启停桌面保活、账号保活（公众版）、实时日志、修改配置、删除账号
+- 支持拖拽卡片调整显示顺序（服务端持久化）
+- 顶部统计：账号数、已登录、保活运行、**今日成功 / 今日失败**（当日保活次数，跨天自动归零）、公众版 / 政企版
+- 卡片/详情展示云电脑配置、地区、到期日期与剩余天数
+- 详情展示移动云账号用户名（从云账号接口获取并缓存）
+- 企业微信群机器人通知：
+  - 账号登录态失效告警 / 恢复通知
+  - 保活失败即时告警 / 保活恢复通知
+  - 云电脑到期提醒（可自定义提前天数与每日通知时间）
+  - 通知总开关与 Webhook 在面板「通知与日志」中配置
+- 日志自动清空：默认每 7 天清空一次全部账号日志，周期可自定义（1–365 天）
+- 保活间隔支持按分钟设置（最小 1 分钟）
+- 白色主题，自适应布局
+
+## 目录结构
+
+- `panel.py`：统一面板（Flask），管理密码登录、通知设置、当日统计、`/api/p/*` 反向代理到公众版后端，`/api/e/*` 为面板内置的政企版多账号运行时（复用 `vendor/enterprise` 协议模块）。
+- `vendor/public/`：上游 [1936-zero/ecloud-cmsszte-alive](https://github.com/1936-zero/ecloud-cmsszte-alive)（MIT），以独立 systemd 服务运行在 `127.0.0.1:18081`，由面板代理访问；已适配短信设备信任回退与多账号卡片。
+- `vendor/enterprise/`：上游 [imHansiy/ecloud-cloudpc-keepalive](https://github.com/imHansiy/ecloud-cloudpc-keepalive)，面板进程内导入其 `login/desktop_list/desktop_session` 等模块实现多账号。
+- `templates/`、`static/`：统一单页前端。
+- `deploy/`：systemd 服务单元。
+
+## 部署
+
+以部署到 `/opt/ecloud-panel` 为例：
+
+```bash
+python3 -m venv /opt/ecloud-panel/.venv
+/opt/ecloud-panel/.venv/bin/pip install -i https://mirrors.aliyun.com/pypi/simple/ flask requests pycryptodome
+
+# 设置面板管理密码
+/opt/ecloud-panel/.venv/bin/python /opt/ecloud-panel/panel.py set-password '<管理密码>'
+
+# systemd
+cp /opt/ecloud-panel/deploy/ecloud-public.service /etc/systemd/system/
+cp /opt/ecloud-panel/deploy/ecloud-panel.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ecloud-public ecloud-panel
+
+# 防火墙放行面板端口
+ufw allow 8088/tcp
+```
+
+`/opt/ecloud-panel/data/panel.env`：
+
+```env
+ECLOUD_PUBLIC_BASE=http://127.0.0.1:18081
+ECLOUD_PUBLIC_TOKEN=<内部共享令牌>
+ECLOUD_PANEL_HOST=0.0.0.0
+ECLOUD_PANEL_PORT=8088
+# 通知消息中附带的面板地址（可选，默认 http://127.0.0.1:8088）
+ECLOUD_PANEL_URL=http://your-server:8088
+```
+
+`/opt/ecloud-panel/data/public.env`：
+
+```env
+ECLOUD_WEBUI_TOKEN=<与上面相同的令牌>
+ECLOUD_WEB_ACCOUNTS_DIR=/opt/ecloud-panel/data/public/web_accounts
+ECLOUD_DATA_DIR=/opt/ecloud-panel/data/public
+```
+
+## 数据与安全
+
+- 运行数据默认保存在 `data/`（可用环境变量 `ECLOUD_PANEL_DATA` 修改）：
+  - 面板配置：`panel.json`、`panel_secret`、`notify.json`
+  - 账号凭证：`public/web_accounts/`、`enterprise_accounts.json`（权限 600，请勿外传/提交 Git）
+  - 缓存：`desktop_info.json`、`card_order.json`、`ka_stats.json`、`expiry_state.json`
+- 面板使用管理密码登录；公网暴露建议配合 HTTPS 反向代理或限制来源 IP。
+- 保活状态持久化：`keepalive_desired` 为真时，服务重启后会自动恢复各账号保活。

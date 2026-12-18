@@ -1,0 +1,17 @@
+[Unit]
+Description=Ecloud Unified Keepalive Panel (public + enterprise)
+After=network-online.target ecloud-public.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ecloud-panel
+EnvironmentFile=/opt/ecloud-panel/data/panel.env
+ExecStart=/opt/ecloud-panel/.venv/bin/python panel.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

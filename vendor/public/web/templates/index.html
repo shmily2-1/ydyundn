@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>公众移动云电脑保活</title>
+<link rel="icon" type="image/png" href="/static/logo.png?v=logo20260721c">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=fixak20260722a">
+<!-- #75fixr: 穿透/内嵌浏览器常缓存旧 style.css；关键底钮+toast 内联，HTML 一更即生效 -->
+<style id="fixr-mobile-config-actions">
+/* toast 气泡（对齐爱家：底中浮层，不依赖 style.css 缓存） */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 120;
+  max-width: min(480px, calc(100% - 24px));
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid rgba(20, 40, 80, 0.14);
+  color: #1a2332;
+  box-shadow: 0 8px 24px rgba(20, 40, 80, 0.14);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.toast.hidden { display: none !important; }
+.toast.error {
+  border-color: rgba(228, 0, 20, 0.28);
+  color: #b42318;
+  background: #fff7f7;
+}
+@media (max-width: 520px) {
+  #config-modal .config-modal-fields {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+  }
+  #config-modal .config-modal-fields > .field,
+  #config-modal .config-modal-fields > .field.span-2,
+  #config-modal .config-modal-fields > [class*="span"] {
+    grid-column: 1 / -1 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+  #config-modal .config-modal-fields input,
+  #config-modal .config-modal-fields select {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+  #config-modal .modal-actions.config-modal-actions,
+  #config-modal .config-modal-actions {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    margin: 10px 0 0 !important;
+    padding: 0 !important;
+    justify-content: initial !important;
+    align-items: stretch !important;
+  }
+  #config-modal .config-modal-actions > .btn,
+  #config-modal .config-modal-actions > button {
+    display: flex !important;
+    flex: none !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 8px 4px !important;
+    font-size: 12px !important;
+    justify-content: center !important;
+    align-items: center !important;
+    box-sizing: border-box !important;
+    white-space: nowrap !important;
+    text-align: center !important;
+  }
+}
+</style>
+</head>
+<body>
+
+<!-- Access gate: setup / login before console -->
+<div id="access-gate" class="access-gate hidden" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="gate-title">
+  <div class="access-gate-card">
+    <div class="access-gate-brand">
+      <img class="access-gate-logo brand-mark" src="/static/logo.png?v=logo20260721c" width="40" height="40" alt="" />
+      <div>
+        <h1 id="gate-title">设置访问密钥</h1>
+        <p class="access-gate-sub" id="gate-sub">首次部署可选：保护控制台，之后可在顶栏修改。</p>
+      </div>
+    </div>
+    <div id="gate-setup-panel" class="access-gate-panel hidden">
+      <label class="field">
+        <span>访问密钥</span>
+        <div class="field-row">
+          <input type="password" id="gate-setup-input" autocomplete="new-password" placeholder="至少 4 位" />
+          <button type="button" class="btn btn-ghost btn-sm" id="gate-setup-show" aria-pressed="false" title="显示或隐藏密钥">显示密钥</button>
+        </div>
+      </label>
+      <p class="access-gate-err" id="gate-setup-err" aria-live="polite"></p>
+      <div class="access-gate-actions access-gate-actions-setup">
+        <div class="access-gate-actions-row">
+          <button type="button" class="btn btn-ghost" id="gate-setup-gen">随机生成</button>
+          <button type="button" class="btn btn-ghost" id="gate-setup-skip">不设置，直接进入</button>
+        </div>
+        <button type="button" class="btn btn-primary" id="gate-setup-ok">保存并进入</button>
+      </div>
+      <p class="access-gate-note">高级：也可写环境变量 <code>ECLOUD_WEBUI_TOKEN</code> 后重启。</p>
+    </div>
+    <div id="gate-login-panel" class="access-gate-panel hidden">
+      <label class="field">
+        <span>访问密钥</span>
+        <div class="field-row">
+          <input type="password" id="gate-login-input" autocomplete="current-password" placeholder="输入访问密钥" />
+          <button type="button" class="btn btn-ghost btn-sm" id="gate-login-show" aria-pressed="false" title="显示或隐藏密钥">显示密钥</button>
+        </div>
+      </label>
+      <p class="access-gate-err" id="gate-login-err" role="alert" aria-live="polite"></p>
+      <div class="access-gate-actions">
+        <button type="button" class="btn btn-primary" id="gate-login-ok">进入控制台</button>
+      </div>
+      <p class="access-gate-note">密钥仅保存在本浏览器 localStorage，不上传第三方。</p>
+    </div>
+  </div>
+</div>
+
+<div class="app" id="app">
+  <header class="topbar">
+    <div class="brand">
+      <!-- 照抄爱家 index.html topbar：img.brand-mark + logo.png 34×34 -->
+      <img class="brand-mark" src="/static/logo.png?v=logo20260721c" width="34" height="34" alt="公众移动云电脑保活" />
+      <div class="brand-text">
+        <h1>公众移动云电脑保活</h1>
+        <p class="brand-sub">云电脑保活管理台 · 关掉页面仍在后台运行</p>
+      </div>
+    </div>
+    <div class="top-stats" id="top-stats" aria-live="polite">
+      <span class="stat" data-k="total">账号 0</span>
+      <span class="stat stat-run" data-k="running">保活 0</span>
+      <span class="stat" data-k="idle">空闲 0</span>
+      <span class="stat stat-err" data-k="error">异常 0</span>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="btn btn-ghost" id="btn-token" title="访问密钥">密钥</button>
+      <button type="button" class="btn btn-ghost" id="btn-refresh">刷新</button>
+      <button type="button" class="btn btn-ghost" id="btn-help">说明</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="composer" id="composer" aria-label="新建账号">
+      <div class="composer-head">
+        <h2>新建 / 登录账号</h2>
+        <p class="hint" id="c-sms-msg">公众 e 云 Path B（CLI 壳）。账密 → 登录；need_sms 时接口自带手机号并自动发码，你只需填验证码 → 选桌面启动保活。</p>
+      </div>
+
+      <!-- 一行：显示名/间隔/短信/发码同短宽；账密等长；登录后并列验证码+重发+验证 -->
+      <div class="composer-row" id="c-login-row">
+        <label class="field field-sm">
+          <span>显示名</span>
+          <input type="text" id="c-label" placeholder="可选" autocomplete="off" />
+        </label>
+        <label class="field field-sm">
+          <span>间隔(秒)</span>
+          <input type="number" id="c-interval" value="300" min="30" max="3600" title="Path B 保活间隔" />
+        </label>
+        <label class="field field-md">
+          <span>账号 <em>*</em></span>
+          <input type="text" id="c-username" placeholder="公众移动云账号" autocomplete="username" />
+        </label>
+        <label class="field field-md">
+          <span>密码 <em>*</em></span>
+          <input type="password" id="c-password" placeholder="登录密码" autocomplete="current-password" />
+        </label>
+        <div class="field field-btn">
+          <span>&nbsp;</span>
+          <button type="button" class="btn btn-secondary" id="c-login">登录</button>
+        </div>
+        <label class="field field-sm" id="c-sms">
+          <span>验证码</span>
+          <input type="text" id="c-code" placeholder="短信数字" autocomplete="one-time-code" />
+        </label>
+        <div class="field field-btn">
+          <span>&nbsp;</span>
+          <button type="button" class="btn btn-ghost" id="c-send-sms">重发</button>
+        </div>
+        <div class="field field-btn">
+          <span>&nbsp;</span>
+          <button type="button" class="btn btn-primary" id="c-verify-sms">验证</button>
+        </div>
+      </div>
+      <!-- 手机号不占 UI：由 login 接口写入 state.mobile（对齐 CLI result.mobile） -->
+
+      <!-- 常显：未登录时空态；登录后刷 list-desktops -->
+      <div id="c-desktop-wrap" class="desktop-box">
+        <div class="desktop-head">
+          <strong>选择云电脑</strong>
+          <span class="hint">等同 CLI <code>list-desktops</code>。登录成功后点「刷新桌面」或自动列出；选中后再启动保活。</span>
+        </div>
+        <div id="c-desktop-list" class="desktop-list">
+          <p class="hint" id="c-desktop-empty">尚未登录。请先账号密码登录，成功后此处显示桌面列表。</p>
+        </div>
+        <div class="composer-actions">
+          <button type="button" class="btn btn-primary" id="c-start" disabled>启动保活</button>
+          <button type="button" class="btn btn-ghost" id="c-refresh-desktops">刷新桌面</button>
+        </div>
+      </div>
+
+      <p class="composer-err" id="c-err" hidden></p>
+      <p class="composer-ok" id="c-ok" hidden></p>
+    </section>
+
+    <section class="timeline-wrap">
+      <div class="timeline-head">
+        <h2>账号卡片</h2>
+        <p class="hint">一卡一账号：启停 Path B 桌面保活、配置密码/间隔与桌面、日志与删除（账号态随 CLI 自动）。</p>
+      </div>
+      <div class="timeline" id="timeline"></div>
+      <div class="empty" id="empty-state" hidden>
+        <p>还没有账号。上方登录后会自动建卡。</p>
+      </div>
+    </section>
+
+    <section class="global-log-panel" aria-label="运行日志（双击查看全部）">
+      <div class="panel-head">
+        <h3>运行日志（双击查看全部）</h3>
+        <div class="panel-head-actions">
+          <button type="button" class="btn btn-ghost" id="btn-clear-log">清空</button>
+        </div>
+      </div>
+      <div class="log-box log-viewport" id="global-log" title="双击查看全部" role="log" aria-live="polite"></div>
+      <p class="sys-info" id="sys-info">公众移动云电脑保活 · WebUI · 关掉页面仍在后台运行</p>
+    </section>
+  </main>
+
+</div>
+
+<!-- full log modal (parity aijia: dblclick #global-log) -->
+<div class="modal log-modal log-full-modal hidden" id="log-full-modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="log-full-title">
+  <div class="modal-card log-full-dialog log-full-card log-modal-card">
+    <div class="log-full-head modal-head">
+      <h2 id="log-full-title" class="log-full-title">运行日志</h2>
+      <button type="button" class="btn btn-ghost modal-x" id="log-full-close" data-close-log-modal="1" aria-label="关闭" title="关闭">×</button>
+    </div>
+    <div class="log-box log-full-body log-full-box" id="log-full-body" data-log-modal-body="1" role="log" aria-live="polite"></div>
+  </div>
+</div>
+
+
+<!-- Token secondary page: change / clear local / disable auth (parity aijia) -->
+<div class="modal hidden" id="token-modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+  <div class="modal-card token-modal-card">
+    <div class="modal-head token-modal-head">
+      <h2 id="token-modal-title">访问密钥</h2>
+      <button type="button" class="btn btn-ghost modal-x token-modal-x" id="token-modal-close" aria-label="关闭">×</button>
+    </div>
+    <p class="token-modal-status" id="token-modal-status">正在读取鉴权状态…</p>
+    <div class="token-modal-field field">
+      <label for="token-modal-current">当前密钥</label>
+      <div class="field-row">
+        <input type="password" id="token-modal-current" autocomplete="current-password" placeholder="本机已保存则自动填充" />
+        <button type="button" class="btn btn-ghost btn-sm" id="token-modal-show-current" aria-pressed="false" title="显示或隐藏密钥">显示</button>
+      </div>
+    </div>
+    <div class="token-modal-field field">
+      <label for="token-modal-new">新密钥（启用/修改时填写）</label>
+      <div class="field-row">
+        <input type="password" id="token-modal-new" autocomplete="new-password" placeholder="至少 4 位" />
+        <button type="button" class="btn btn-ghost btn-sm" id="token-modal-show-new" aria-pressed="false" title="显示或隐藏密钥">显示</button>
+      </div>
+    </div>
+    <div class="token-modal-actions">
+      <button type="button" class="btn btn-primary" id="token-modal-enable">启用 / 修改</button>
+      <button type="button" class="btn btn-secondary" id="token-modal-gen">随机生成</button>
+      <button type="button" class="btn btn-ghost" id="token-modal-clear-local">清除本机密钥</button>
+      <button type="button" class="btn btn-danger" id="token-modal-disable">关闭鉴权</button>
+    </div>
+    <p class="token-modal-err" id="token-modal-err" role="alert"></p>
+    <p class="token-modal-note">启用=用当前/新密钥开鉴权；修改需填新密钥。关闭后任何人可操作；清除本机仅删浏览器保存的密钥。</p>
+  </div>
+</div>
+
+
+<div class="modal hidden" id="config-modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+  <div class="modal-card config-modal-card">
+    <div class="modal-head">
+      <h2 id="config-modal-title">账号配置</h2>
+      <button type="button" class="btn btn-ghost modal-x" id="config-modal-close" aria-label="关闭">×</button>
+    </div>
+    <p class="config-modal-err" id="config-modal-err" role="alert" hidden></p>
+    <div class="config-modal-fields" id="config-modal-body">
+      <!-- filled by JS -->
+    </div>
+    <div class="modal-actions config-modal-actions">
+      <button type="button" class="btn btn-secondary" id="config-modal-login">登录</button>
+      <button type="button" class="btn btn-primary" id="config-modal-save">保存</button>
+      <button type="button" class="btn btn-danger" id="config-modal-delete">删除</button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除确认（对齐爱家：配置弹窗内删除 → 二次确认） -->
+<div class="modal hidden" id="confirm-modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+  <div class="modal-card confirm-modal-card">
+    <h3 id="confirm-modal-title">确认</h3>
+    <p id="confirm-modal-body">确定？</p>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-ghost" id="confirm-modal-cancel">取消</button>
+      <button type="button" class="btn btn-danger" id="confirm-modal-ok">确定删除</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="help-modal" aria-hidden="true">
+  <div class="modal-card">
+    <h3>使用说明</h3>
+    <ul>
+      <li>本页管理<strong>公众移动云电脑</strong> Path B 保活（非爱家线）。</li>
+      <li>上方登录；短信区常显（设备信任/增强策略授权）。</li>
+      <li>卡片「启动」= Path B 桌面保活（账号登录态随 CLI 自动开启）；「停止」同步停保活。</li>
+      <li>删除账号在「配置」弹窗内（需二次确认）。</li>
+      <li>关掉浏览器后，已启动的保活仍在服务端后台运行。</li>
+      <li>可选「访问密钥」：首次可设置，之后顶栏可改/关；请求带 Bearer。</li>
+    </ul>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-primary" id="help-close">知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- #75fixr: 全局 toast 气泡（发码成功等） -->
+<div class="toast hidden" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="{{ url_for('static', filename='app.js') }}?v=56bfaaf6"></script>
+</body>
+</html>
