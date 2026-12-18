@@ -428,6 +428,7 @@ class KeepaliveManager:
         plain_path: str | Path | None = None,
         label: str = "",
         out_dir: str | Path | None = None,
+        account_info_fn: Callable[[], dict] | None = None,
     ):
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -448,6 +449,7 @@ class KeepaliveManager:
         self._last_heart_ok: Optional[bool] = None
         self._heart_listen = _DEFAULT_HEART_LISTEN_S
         self._label = (label or "").strip()
+        self._account_info_fn = account_info_fn
         self._config_path: Path | None = (
             Path(config_path).expanduser() if config_path else None
         )
@@ -541,6 +543,19 @@ class KeepaliveManager:
             self._log_seq, entry = _make_log_entry(self._log_seq, level, msg)
             self._logs.append(entry)
 
+    def _stats_account_info(self) -> dict:
+        info = None
+        if callable(self._account_info_fn):
+            try:
+                info = self._account_info_fn()
+            except Exception:
+                info = None
+        acct = dict(info) if isinstance(info, dict) else {}
+        acct.setdefault("edition", "public")
+        acct.setdefault("label", self._label)
+        acct.setdefault("key", f"public:{acct.get('id') or self._label or 'account'}")
+        return acct
+
     def _record_success(self, uptime: str, heart_ok: Optional[bool] = None):
         with self._lock:
             self._last_uptime = uptime or self._last_uptime
@@ -561,7 +576,7 @@ class KeepaliveManager:
             if heart_ok is not None:
                 self._last_heart_ok = heart_ok
         try:
-            ka_stats.record("failure")
+            ka_stats.record("failure", self._stats_account_info(), str(msg or ""))
         except Exception:
             pass
 

@@ -685,6 +685,18 @@ class EntAccount:
                 self._starting = False
             return {"ok": False, "error": f"启动保活失败: {e}"}
 
+    def _ka_stats_account(self) -> dict:
+        with self._lock:
+            m = self._meta
+            return {
+                "key": f"enterprise:{self.id}",
+                "edition": "enterprise",
+                "id": self.id,
+                "label": str(m.get("label") or self.id),
+                "username": str(m.get("username") or ""),
+                "cloud_username": str(m.get("cloud_username") or ""),
+            }
+
     def _ka_loop(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
         http = self.get_http()
         session = _ENT["desktop_session"].DesktopSession(http, inst, mid)
@@ -712,7 +724,7 @@ class EntAccount:
                     self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
                     self._ka.update({"last_error": err, "health": "error"})
                 self.log("WARN", f"[{rnd}] 保活失败: {err}")
-                _ka_stats_record("failure")
+                _ka_stats_record("failure", self._ka_stats_account(), err)
                 if _token_maybe_expired(e):
                     self.log("INFO", "token 可能失效，尝试重新登录...")
                     tok = self.relogin()
@@ -738,7 +750,7 @@ class EntAccount:
                                 self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
                                 self._ka.update({"last_error": err2, "health": "error"})
                             self.log("WARN", f"[{rnd}] 重新登录后重试保活失败: {err2}")
-                            _ka_stats_record("failure")
+                            _ka_stats_record("failure", self._ka_stats_account(), err2)
                     else:
                         self.log("ERROR", "重新登录失败（可能需短信验证）")
             if stop_ev.wait(interval):
@@ -1403,16 +1415,50 @@ def _ka_stats_load_raw() -> dict:
     return {}
 
 
-def _ka_stats_record(kind: str) -> dict:
+def _ka_stats_safe_error(msg) -> str:
+    s = str(msg or "").strip()
+    if len(s) > 240:
+        s = s[:240] + "..."
+    return s
+
+
+def _ka_stats_normalize(d: dict, today: str) -> dict:
+    if d.get("date") != today:
+        return {"date": today, "success": 0, "failure": 0, "failure_accounts": {}}
+    if not isinstance(d.get("failure_accounts"), dict):
+        d["failure_accounts"] = {}
+    return d
+
+
+def _ka_stats_record(kind: str, account=None, error: str = "") -> dict:
     with _ka_stats_lock:
         today = _ka_stats_today()
-        d = _ka_stats_load_raw()
-        if d.get("date") != today:
-            d = {"date": today, "success": 0, "failure": 0}
+        d = _ka_stats_normalize(_ka_stats_load_raw(), today)
         if kind == "success":
             d["success"] = int(d.get("success") or 0) + 1
         elif kind == "failure":
             d["failure"] = int(d.get("failure") or 0) + 1
+            acct = account if isinstance(account, dict) else None
+            key = str((acct or {}).get("key") or "").strip()
+            if acct and key:
+                fa = d.setdefault("failure_accounts", {})
+                if not isinstance(fa, dict):
+                    fa = {}
+                    d["failure_accounts"] = fa
+                prev = fa.get(key) if isinstance(fa.get(key), dict) else {}
+                item = dict(prev)
+                item.update({
+                    "key": key,
+                    "edition": str(acct.get("edition") or prev.get("edition") or ""),
+                    "id": str(acct.get("id") or prev.get("id") or ""),
+                    "label": str(acct.get("label") or prev.get("label") or ""),
+                    "username": str(acct.get("username") or prev.get("username") or ""),
+                    "cloud_username": str(acct.get("cloud_username") or prev.get("cloud_username") or ""),
+                    "count": int(prev.get("count") or 0) + 1,
+                    "last_error": _ka_stats_safe_error(error) or str(prev.get("last_error") or ""),
+                    "last_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+                fa[key] = item
         d["date"] = today
         try:
             _atomic_write_json(KA_STATS_FILE, d)
@@ -1421,16 +1467,27 @@ def _ka_stats_record(kind: str) -> dict:
         return dict(d)
 
 
+def _ka_stats_failure_accounts(d: dict) -> list[dict]:
+    fa = d.get("failure_accounts")
+    if not isinstance(fa, dict):
+        return []
+    out = []
+    for item in fa.values():
+        if isinstance(item, dict) and item.get("key"):
+            out.append(dict(item))
+    out.sort(key=lambda x: (int(x.get("count") or 0), str(x.get("last_time") or "")), reverse=True)
+    return out
+
+
 def _ka_stats_snapshot() -> dict:
     with _ka_stats_lock:
         today = _ka_stats_today()
-        d = _ka_stats_load_raw()
-        if d.get("date") != today:
-            return {"date": today, "success": 0, "failure": 0}
+        d = _ka_stats_normalize(_ka_stats_load_raw(), today)
         return {
             "date": today,
             "success": int(d.get("success") or 0),
             "failure": int(d.get("failure") or 0),
+            "failure_accounts": _ka_stats_failure_accounts(d),
         }
 
 
@@ -1739,25 +1796,33 @@ def api_card_order_set():
 @require_auth
 def api_panel_today_stats():
     ent = _ka_stats_snapshot()
-    pub = {"date": ent["date"], "success": 0, "failure": 0}
+    pub = {"date": ent["date"], "success": 0, "failure": 0, "failure_accounts": []}
     headers = {"Authorization": f"Bearer {PUBLIC_TOKEN}"} if PUBLIC_TOKEN else {}
     try:
         r = requests.get(f"{PUBLIC_BASE}/api/ka-stats", headers=headers, timeout=5)
         if r.status_code == 200:
             d = r.json()
             if isinstance(d, dict):
+                pub_accounts = d.get("failure_accounts")
                 pub = {
                     "date": str(d.get("date") or ent["date"]),
                     "success": int(d.get("success") or 0),
                     "failure": int(d.get("failure") or 0),
+                    "failure_accounts": pub_accounts if isinstance(pub_accounts, list) else [],
                 }
     except Exception:
         pass
+    failure_accounts = []
+    for item in list(ent.get("failure_accounts") or []) + list(pub.get("failure_accounts") or []):
+        if isinstance(item, dict) and item.get("key"):
+            failure_accounts.append(item)
+    failure_accounts.sort(key=lambda x: (int(x.get("count") or 0), str(x.get("last_time") or "")), reverse=True)
     return jsonify({
         "ok": True,
         "date": ent["date"],
         "success": int(ent.get("success") or 0) + int(pub.get("success") or 0),
         "failure": int(ent.get("failure") or 0) + int(pub.get("failure") or 0),
+        "failure_accounts": failure_accounts,
         "enterprise": ent,
         "public": pub,
     })

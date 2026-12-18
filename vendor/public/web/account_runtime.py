@@ -245,6 +245,7 @@ class AccountRuntime:
             plain_path=self.plain_path,
             out_dir=self.out_dir,
             label=self.label or self.id,
+            account_info_fn=self._ka_stats_account,
         )
         # L1 账号登录态保活（对应 CLI `python main.py keepalive`），与 Path B 桌面保活独立
         self.aka = AccountKeepaliveManager()
@@ -552,6 +553,17 @@ class AccountRuntime:
             return {"ok": False, "error": "接口未返回用户名"}
         name = self._store_cloud_users(users)
         return {"ok": True, "cloud_username": name, "cloud_users": users}
+
+    def _ka_stats_account(self) -> dict:
+        with self._lock:
+            return {
+                "key": f"public:{self.id}",
+                "edition": "public",
+                "id": self.id,
+                "label": self.label or self.id,
+                "username": self._username or self._cfg.get("username") or "",
+                "cloud_username": str(self._cfg.get("cloud_username") or ""),
+            }
 
     # ------------------------------------------------------------------ public views
     def public_meta(self) -> dict:

@@ -24,7 +24,7 @@
     desktopInfo: {},         // key -> specs/region/expiry (from /api/desktop-info)
     desktopInfoSnap: '',
     detailKey: null,         // 当前打开的账号详情 key
-    todayStats: { success: 0, failure: 0 }, // 当日保活成功/失败次数
+    todayStats: { success: 0, failure: 0, failure_accounts: [] }, // 当日保活成功/失败次数及失败账号明细
     todayStatsSnap: '',
     cardOrder: [],           // 卡片顺序（edition:id 列表，后端持久化）
     cardOrderSnap: '',
@@ -133,7 +133,7 @@
     state.desktopInfo = {};
     state.desktopInfoSnap = '';
     state.detailKey = null;
-    state.todayStats = { success: 0, failure: 0 };
+    state.todayStats = { success: 0, failure: 0, failure_accounts: [] };
     state.todayStatsSnap = '';
     state.cardOrder = [];
     state.cardOrderSnap = '';
@@ -174,10 +174,15 @@
       }
     }
     if (ts && ts.ok) {
-      const snap = JSON.stringify({ s: ts.success, f: ts.failure, d: ts.date });
+      const failureAccounts = Array.isArray(ts.failure_accounts) ? ts.failure_accounts : [];
+      const snap = JSON.stringify({ s: ts.success, f: ts.failure, d: ts.date, fa: failureAccounts });
       if (snap !== state.todayStatsSnap) {
         state.todayStatsSnap = snap;
-        state.todayStats = { success: Number(ts.success) || 0, failure: Number(ts.failure) || 0 };
+        state.todayStats = {
+          success: Number(ts.success) || 0,
+          failure: Number(ts.failure) || 0,
+          failure_accounts: failureAccounts,
+        };
         requestRender();
       }
     }
@@ -536,7 +541,7 @@
       `<span class="stat-chip">已登录 <b>${logged}</b></span>` +
       `<span class="stat-chip green">保活运行 <b>${running}</b></span>` +
       `<span class="stat-chip" title="今日桌面保活成功次数">今日成功 <b>${ts.success || 0}</b></span>` +
-      `<span class="stat-chip red" title="今日桌面保活失败次数">今日失败 <b>${ts.failure || 0}</b></span>` +
+      `<button type="button" class="stat-chip red clickable" data-global="failures" title="点击查看今日保活失败的账号">今日失败 <b>${ts.failure || 0}</b></button>` +
       `<span class="stat-chip">公众版 <b>${pub}</b></span>` +
       `<span class="stat-chip">政企版 <b>${ent}</b></span>`;
     $('#empty').hidden = total !== 0;
@@ -583,6 +588,62 @@
     const grid = $('#grid');
     grid.innerHTML = state.accounts.map(renderMiniCard).join('');
     if (state.detailKey) renderDetail();
+    const fm = $('#mFailures');
+    if (fm && !fm.hidden) renderFailures();
+  }
+
+  function renderFailures() {
+    const body = $('#failuresBody');
+    if (!body) return;
+    const ts = state.todayStats || { success: 0, failure: 0, failure_accounts: [] };
+    const list = Array.isArray(ts.failure_accounts) ? ts.failure_accounts : [];
+    const total = Number(ts.failure) || 0;
+    if (!list.length) {
+      body.innerHTML = `<div class="failures-empty">${total > 0
+        ? '今日累计有保活失败次数，但这台服务器尚未记录到具体账号明细（升级前的失败记录无法回溯）。'
+        : '今日暂无账号保活失败记录。'}</div>`;
+      return;
+    }
+    body.innerHTML =
+      `<div class="failures-summary">今日累计失败 <b>${total}</b> 次，涉及 <b>${list.length}</b> 个账号</div>` +
+      `<div class="failure-list">` + list.map((item) => {
+        const key = item.key || `${item.edition || ''}:${item.id || ''}`;
+        const acc = findAccByKey(key);
+        const edition = (acc && acc.edition) || item.edition || '';
+        const ed = ED[edition] || { label: edition || '账号', badge: '' };
+        const label = (acc && acc.label) || item.label || item.id || '未知账号';
+        const username = (acc && acc.username) || item.username || '';
+        const cloud = (acc && acc.cloud_username) || item.cloud_username || '';
+        const count = Number(item.count) || 0;
+        const lastTime = item.last_time || '';
+        const lastError = item.last_error || '';
+        const sub = [username, cloud].filter(Boolean).join(' · ');
+        return `<div class="failure-item">
+          <div class="failure-head">
+            <div class="card-title">
+              <div class="label">${esc(label)}</div>
+              <div class="user">${esc(sub || '未填写账号')}</div>
+            </div>
+            <div class="failure-meta">
+              <span class="badge ${ed.badge}">${esc(ed.label)}</span>
+              <span class="failure-count">失败 ${count} 次</span>
+            </div>
+          </div>
+          <div class="failure-detail">
+            <span>最后失败：${esc(lastTime || '—')}</span>
+            ${lastError ? `<div class="failure-err">${esc(lastError)}</div>` : ''}
+          </div>
+        </div>`;
+      }).join('') + `</div>`;
+  }
+
+  function openFailures() {
+    closeDetailIfOpen();
+    renderFailures();
+    openModal('mFailures');
+    refreshAccounts().then(() => {
+      if ($('#mFailures') && !$('#mFailures').hidden) renderFailures();
+    }).catch(() => {});
   }
 
   // ---------------------------------------------------------------- 模态框
@@ -611,6 +672,7 @@
     const act = g.dataset.global;
     if (act === 'add') openAdd();
     if (act === 'notify') openNotify();
+    if (act === 'failures') openFailures();
     if (act === 'pwd') {
       closeDetailIfOpen();
       $('#pwdOld').value = '';
