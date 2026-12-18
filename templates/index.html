@@ -151,7 +151,7 @@
   <div class="modal-mask" id="mNotify" hidden>
     <div class="modal">
       <h3>通知与日志设置</h3>
-      <p class="modal-hint">账号登录态失效或保活失败时，通过企业微信群机器人推送告警，恢复后也会推送恢复通知；云电脑到期前按设定时间推送到期提醒。日志默认每 7 天自动清空一次（全部账号）。</p>
+      <p class="modal-hint">账号登录态失效或保活失败持续未恢复时，通过企业微信群机器人推送告警（自动重登恢复的瞬时失败不通知）；已告警的故障恢复后推送恢复通知；云电脑到期前按设定时间推送到期提醒。日志默认每 7 天自动清空一次（全部账号）。</p>
       <div class="field">
         <label class="check-row"><input id="notifyEnabled" type="checkbox" checked> 启用掉线通知</label>
       </div>

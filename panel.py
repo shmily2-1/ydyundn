@@ -1045,12 +1045,17 @@ def send_wecom_markdown(content: str, ignore_enabled: bool = False) -> tuple[boo
 class AccountMonitor:
     """周期巡检面板内全部账号（公众版 + 政企版）。
 
-    发现「登录态失效」或「保活连续 2 轮失败」时发企业微信告警（每次故障只告警一次，
-    恢复后再发一条恢复通知）；手动登出会 suppress 一段时间，避免误报。
+    发现「登录态失效」或「保活持续未恢复」时发企业微信告警（每次故障只告警一次，
+    恢复后再发一条恢复通知）；自动重登/重试恢复的瞬时失败不告警；
+    手动登出会 suppress 一段时间，避免误报。
     """
 
     def __init__(self, interval: float | None = None):
         self.interval = float(interval or os.environ.get("ECLOUD_NOTIFY_CHECK_INTERVAL", "30"))
+        try:
+            self.keepalive_confirm_polls = max(2, int(os.environ.get("ECLOUD_NOTIFY_FAIL_CONFIRM_POLLS", "2") or 2))
+        except (TypeError, ValueError):
+            self.keepalive_confirm_polls = 2
         self._lock = threading.Lock()
         self._status: dict[str, dict] = {}
         self._suppress: dict[str, float] = {}
@@ -1154,8 +1159,8 @@ class AccountMonitor:
                     st["bad"] += 1
                 else:
                     st["bad"] = 0
-                # 保活失败：首次观察到即告警；账号掉线：连续 2 次巡检确认后告警
-                need_bad = 1 if alert_type == "keepalive" else 2
+                # 保活失败：连续多次巡检确认仍未恢复才告警，自动重登恢复的瞬时失败不通知；账号掉线同样连续 2 次确认
+                need_bad = self.keepalive_confirm_polls if alert_type == "keepalive" else 2
                 new_kind = bool(st["alerted"]) and st.get("alert_type") != alert_type
                 if reason and st["bad"] >= need_bad and (not st["alerted"] or new_kind) and not suppressed:
                     st["alerted"] = True
