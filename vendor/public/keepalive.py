@@ -66,6 +66,11 @@ def keepalive_probe(http: EcloudHttpUtil) -> KeepaliveOutcome:
             token_err = token_err or detail
         else:
             last_err = detail
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        log.warning("USER_GET_INFO 瞬时网络异常: %s", detail)
+        if not last_err:
+            last_err = detail
 
     # 2. 桌面列表
     try:
@@ -79,6 +84,11 @@ def keepalive_probe(http: EcloudHttpUtil) -> KeepaliveOutcome:
             token_err = token_err or detail
         else:
             last_err = detail
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        log.warning("USER_GET_DEVICE_INFO 瞬时网络异常: %s", detail)
+        if not last_err:
+            last_err = detail
 
     # 3. 探针上报（模拟一条登录探针事件；失败不影响保活判定）
     try:
@@ -90,6 +100,11 @@ def keepalive_probe(http: EcloudHttpUtil) -> KeepaliveOutcome:
         if _is_token_expired(e):
             token_err = token_err or detail
         elif not last_err:
+            last_err = detail
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        log.warning("PROBE_QKK_BATCHPUSH 瞬时网络异常: %s", detail)
+        if not last_err:
             last_err = detail
 
     if success:

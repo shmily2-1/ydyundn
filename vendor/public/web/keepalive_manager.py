@@ -181,6 +181,25 @@ def _safe_public_err(msg: str) -> str:
     return s
 
 
+def _account_ka_retry_delays() -> tuple[float, ...]:
+    """账号保活瞬时网络异常的自动重试间隔（秒），默认 2/5/10 秒。"""
+    raw = os.environ.get("ECLOUD_ACCOUNT_KEEPALIVE_RETRY_DELAYS", "2,5,10")
+    out: list[float] = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            val = float(part)
+        except ValueError:
+            continue
+        if val >= 0:
+            out.append(min(val, 60.0))
+        if len(out) >= 5:
+            break
+    return tuple(out)
+
+
 class AccountKeepaliveManager:
     """管理账号登录态保活线程，对应 `python main.py keepalive`。"""
 
@@ -313,6 +332,45 @@ class AccountKeepaliveManager:
         ).start()
         return True
 
+    def _sleep_or_stop(self, stop_ev: threading.Event, seconds: float) -> bool:
+        deadline = time.time() + max(0.0, float(seconds))
+        while not stop_ev.is_set():
+            remain = deadline - time.time()
+            if remain <= 0:
+                return False
+            time.sleep(min(0.5, remain))
+        return True
+
+    def _probe_with_retry(self, http: EcloudHttpUtil, stop_ev: threading.Event):
+        """瞬时网络异常自动重试；仅在重试耗尽后把本轮记为失败。"""
+        delays = _account_ka_retry_delays()
+        attempt = 0
+        while True:
+            try:
+                outcome = account_keepalive.keepalive_probe(http)
+            except EcloudError as e:
+                detail = _safe_public_err(f"[{e.code}] {e.message}")
+                outcome = account_keepalive.KeepaliveOutcome(
+                    ok=False if _token_maybe_expired(e) else None,
+                    error=detail,
+                )
+            except Exception as e:
+                detail = _safe_public_err(f"{type(e).__name__}: {e}")
+                outcome = account_keepalive.KeepaliveOutcome(ok=None, error=detail)
+            if outcome.ok is not None:
+                return outcome
+            if attempt >= len(delays):
+                return outcome
+            delay = delays[attempt]
+            attempt += 1
+            self._log(
+                "WARN",
+                f"账号保活遇到瞬时异常，{delay:g}s 后自动重试（{attempt}/{len(delays)}）: "
+                f"{_safe_public_err(outcome.error) or '无详情'}",
+            )
+            if self._sleep_or_stop(stop_ev, delay):
+                return None
+
     def _run(self, http: EcloudHttpUtil, interval: int, relogin_fn, stop_ev=None):
         # H4: poll the per-worker Event handed in by start(); an orphaned old
         # thread keeps its own (set) Event and exits, so it can never observe a
@@ -324,27 +382,27 @@ class AccountKeepaliveManager:
                 self._rounds += 1
                 current_round = self._rounds
             try:
-                outcome = account_keepalive.keepalive_probe(http)
+                outcome = self._probe_with_retry(http, stop_ev)
+                if outcome is None:
+                    break
                 if outcome.ok is True:
                     self._record_success()
                     self._log("INFO", f"[{current_round}] 账号保活成功")
                 elif outcome.ok is None:
-                    # None = 本轮全部失败但均非 token 错误（服务端 5xx / 瞬时抖动）。
-                    # 只重试下一轮，不做密码重登，避免故障期的密码重登风暴。真正的
-                    # token 失效由 keepalive_probe 返回 ok=False，仍走下面的重登分支。
+                    # None = 本轮全部失败但均非 token 错误（服务端 5xx / 瞬时断连）。
+                    # 已在 _probe_with_retry 内自动重试；重试耗尽仍失败才记状态。
                     detail = (
                         f"本轮请求失败（非token错误: "
-                        f"{_safe_public_err(outcome.error) or '无详情'}），下轮重试"
+                        f"{_safe_public_err(outcome.error) or '无详情'}），自动重试后仍未恢复"
                     )
                     self._record_error(detail)
-                    self._log("WARN", f"[{current_round}] {detail}")
+                    self._log("WARN", f"[{current_round}] 账号保活失败: {detail}")
                 else:
-                    # outcome.ok is False → token 真失效：带上服务端真实报错，重登刷新 token
+                    # outcome.ok is False → token 真失效：先自动重登+重试，恢复成功不进入错误态
                     detail = (
                         f"token失效，需重新登录（服务端返回: "
                         f"{_safe_public_err(outcome.error) or '无详情'}）"
                     )
-                    self._record_error(detail)
                     self._log("WARN", f"[{current_round}] 账号保活失败: {detail}")
                     if relogin_fn:
                         try:
@@ -352,26 +410,28 @@ class AccountKeepaliveManager:
                             if token:
                                 http.set_token(token)
                                 self._log("INFO", "重新登录成功，立即重试账号保活")
-                                try:
-                                    ok2 = account_keepalive.keepalive_probe(http).ok
-                                    if ok2:
-                                        self._record_success()
-                                        self._log("INFO", f"[{current_round}] 重登后账号保活成功")
-                                    else:
-                                        msg = "重登后账号保活仍返回失败"
-                                        self._record_error(msg)
-                                        self._log("WARN", f"[{current_round}] {msg}")
-                                except Exception as retry_ex:
-                                    msg = _safe_public_err(str(retry_ex))
+                                res2 = self._probe_with_retry(http, stop_ev)
+                                if res2 is None:
+                                    break
+                                if res2.ok is True:
+                                    self._record_success()
+                                    self._log("INFO", f"[{current_round}] 重登后账号保活成功")
+                                else:
+                                    detail2 = _safe_public_err(res2.error) if res2.error else ""
+                                    msg = "重登后账号保活仍返回失败" + (f": {detail2}" if detail2 else "")
                                     self._record_error(msg)
-                                    self._log("WARN", f"[{current_round}] 重登后仍失败: {msg}")
+                                    self._log("WARN", f"[{current_round}] {msg}")
                             else:
+                                self._record_error("重新登录失败")
                                 self._log("ERROR", "重新登录失败")
                         except Exception as ex:
-                            self._log("ERROR", f"重新登录异常: {_safe_public_err(str(ex))}")
+                            msg = _safe_public_err(str(ex))
+                            self._record_error(f"重新登录异常: {msg}")
+                            self._log("ERROR", f"重新登录异常: {msg}")
+                    else:
+                        self._record_error(detail)
             except EcloudError as e:
                 detail = _safe_public_err(f"[{e.code}] {e.message}")
-                self._record_error(detail)
                 self._log("WARN", f"[{current_round}] 账号保活失败: {detail}")
                 if relogin_fn and _token_maybe_expired(e):
                     try:
@@ -379,25 +439,27 @@ class AccountKeepaliveManager:
                         if token:
                             http.set_token(token)
                             self._log("INFO", "重新登录成功，立即重试账号保活")
-                            try:
-                                ok2 = account_keepalive.keepalive_once(http)
-                                if ok2:
-                                    self._record_success()
-                                    self._log("INFO", f"[{current_round}] 重登后账号保活成功")
-                                else:
-                                    msg = "重登后账号保活仍返回失败"
-                                    self._record_error(msg)
-                                    self._log("WARN", f"[{current_round}] {msg}")
-                            except Exception as retry_ex:
-                                msg = _safe_public_err(str(retry_ex))
+                            res2 = self._probe_with_retry(http, stop_ev)
+                            if res2 is None:
+                                break
+                            if res2.ok is True:
+                                self._record_success()
+                                self._log("INFO", f"[{current_round}] 重登后账号保活成功")
+                            else:
+                                msg = "重登后账号保活仍返回失败"
                                 self._record_error(msg)
-                                self._log("WARN", f"[{current_round}] 重登后仍失败: {msg}")
+                                self._log("WARN", f"[{current_round}] {msg}")
                         else:
+                            self._record_error("重新登录失败")
                             self._log("ERROR", "重新登录失败")
                     except Exception as ex:
-                        self._log("ERROR", f"重新登录异常: {_safe_public_err(str(ex))}")
+                        msg = _safe_public_err(str(ex))
+                        self._record_error(f"重新登录异常: {msg}")
+                        self._log("ERROR", f"重新登录异常: {msg}")
+                else:
+                    self._record_error(detail)
             except Exception as e:
-                msg = _safe_public_err(str(e))
+                msg = _safe_public_err(f"{type(e).__name__}: {e}")
                 self._record_error(msg)
                 self._log("ERROR", f"[{current_round}] 账号保活异常: {msg}")
 
