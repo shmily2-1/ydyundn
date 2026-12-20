@@ -20,7 +20,8 @@
 - 日志自动清空：默认每 7 天清空一次全部账号日志，周期可自定义（1–365 天）
 - 保活间隔支持按分钟设置（最小 1 分钟）
 - 政企版登录态自动维护：token 临近有效期时提前主动刷新登录态，避免每 30 分钟因 token 过期产生一次失败记录；若仍遇到失效，则自动重新登录并立即重试保活作为兜底
-- 政企版桌面自动恢复：检测到桌面关机/不可用或保活异常时自动查询桌面状态，必要时调用开机接口自动开机并轮询恢复；同时记录桌面运行时长重置（重启/关机再开机）情况
+- 政企版桌面自动恢复：检测到桌面关机/不可用或保活异常时自动查询桌面状态，必要时调用开机接口（`operate=available`）自动开机并轮询恢复；同时记录桌面运行时长重置（重启/关机再开机）情况
+- 政企版 CMSSZTE 桌面 Path B 会话保活：对比官方客户端桌面连接流程，对 CMSSZTE 桌面使用真实 SPICE 桌面心跳 + 运行时长校验（`ent_pathb_worker.py` 独立子进程，按桌面 `customLoginParams` 自动选择区域 CAG，凭证/配置权限 600，按轮次自动签发/复用 connectStr）；ZTE 等其它厂商仍走 HTTP desktopUptime；登录时同步保存 accessTicket 供后续会话功能扩展
 - 公众版账号保活网络异常自动修复：单个检测接口断连不打断整轮；遇到瞬时断连/超时按 2、5、10 秒自动重试，重试恢复不进入失败告警状态（`ECLOUD_ACCOUNT_KEEPALIVE_RETRY_DELAYS` 可调）
 - 白色主题，自适应布局
 
@@ -29,6 +30,7 @@
 - `panel.py`：统一面板（Flask），管理密码登录、通知设置、当日统计、`/api/p/*` 反向代理到公众版后端，`/api/e/*` 为面板内置的政企版多账号运行时（复用 `vendor/enterprise` 协议模块）。
 - `vendor/public/`：上游 [1936-zero/ecloud-cmsszte-alive](https://github.com/1936-zero/ecloud-cmsszte-alive)（MIT），以独立 systemd 服务运行在 `127.0.0.1:18081`，由面板代理访问；已适配短信设备信任回退与多账号卡片。
 - `vendor/enterprise/`：上游 [imHansiy/ecloud-cloudpc-keepalive](https://github.com/imHansiy/ecloud-cloudpc-keepalive)，面板进程内导入其 `login/desktop_list/desktop_session` 等模块实现多账号。
+- `ent_pathb_worker.py`：政企版 CMSSZTE 桌面的 Path B SPICE 保活单轮子进程（隔离 `vendor/public` 与 `vendor/enterprise` 同名模块，输入经 0600 临时文件传递）。
 - `templates/`、`static/`：统一单页前端。
 - `deploy/`：systemd 服务单元。
 
@@ -65,6 +67,11 @@ ECLOUD_PANEL_URL=http://your-server:8088
 # 政企版 token 有效期与提前刷新余量（秒，可选，默认 1800 / 120）
 ECLOUD_ENT_TOKEN_TTL_SECONDS=1800
 ECLOUD_ENT_TOKEN_REFRESH_MARGIN_SECONDS=120
+# 政企版 CMSSZTE 桌面 Path B（默认启用；=0 关闭回退 HTTP desktopUptime）
+ECLOUD_ENT_PATHB=1
+ECLOUD_ENT_PATHB_VENDORS=CMSSZTE
+ECLOUD_ENT_PATHB_HEART=35
+ECLOUD_ENT_PATHB_TIMEOUT=300
 ```
 
 `/opt/ecloud-panel/data/public.env`：
@@ -80,6 +87,7 @@ ECLOUD_DATA_DIR=/opt/ecloud-panel/data/public
 - 运行数据默认保存在 `data/`（可用环境变量 `ECLOUD_PANEL_DATA` 修改）：
   - 面板配置：`panel.json`、`panel_secret`、`notify.json`
   - 账号凭证：`public/web_accounts/`、`enterprise_accounts.json`（权限 600，请勿外传/提交 Git）
+  - 政企版 Path B 凭证：`ent_pathb/<账号id>/connectstr.plain`、`cloud_pc.json`（目录 700、文件 600，请勿外传/提交 Git）
   - 缓存：`desktop_info.json`、`card_order.json`、`ka_stats.json`、`expiry_state.json`
 - 面板使用管理密码登录；公网暴露建议配合 HTTPS 反向代理或限制来源 IP。
 - 保活状态持久化：`keepalive_desired` 为真时，服务重启后会自动恢复各账号保活。

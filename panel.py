@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -214,6 +215,35 @@ def _ent_poweron_timeout_seconds() -> float:
         return 180.0
 
 
+def _ent_pathb_enabled() -> bool:
+    raw = str(os.environ.get("ECLOUD_ENT_PATHB", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _ent_pathb_vendors() -> set[str]:
+    raw = str(os.environ.get("ECLOUD_ENT_PATHB_VENDORS", "CMSSZTE") or "CMSSZTE")
+    return {s.strip().upper() for s in raw.split(",") if s.strip()}
+
+
+def _ent_pathb_heart_seconds() -> float:
+    try:
+        return min(120.0, max(5.0, float(os.environ.get("ECLOUD_ENT_PATHB_HEART", "35") or 35)))
+    except (TypeError, ValueError):
+        return 35.0
+
+
+def _ent_pathb_timeout_seconds() -> float:
+    try:
+        return max(60.0, float(os.environ.get("ECLOUD_ENT_PATHB_TIMEOUT", "300") or 300))
+    except (TypeError, ValueError):
+        return 300.0
+
+
+def _text_maybe_token_expired(text) -> bool:
+    msg = str(text or "").lower()
+    return any(h in msg for h in ["token", "失效", "未登录", "expire", "401", "授权", "过期"])
+
+
 def _uptime_text_to_seconds(value) -> int:
     s = str(value or "")
     total = 0
@@ -375,13 +405,15 @@ class EntAccount:
                     pass
             return self._http
 
-    def set_token(self, token: str) -> None:
+    def set_token(self, token: str, access_ticket: str = "") -> None:
         if not isinstance(token, str) or not token.strip():
             return
         token = token.strip()
         with self._lock:
             self._meta["access_token"] = token
             self._meta["token_issued_at"] = time.time()
+            if isinstance(access_ticket, str) and access_ticket.strip():
+                self._meta["access_ticket"] = access_ticket.strip()
             self._meta["updated_at"] = _now_iso()
             self.mgr.save()
             if self._http is not None:
@@ -483,7 +515,7 @@ class EntAccount:
             if not token:
                 self.log("ERROR", "登录返回成功但缺少 access_token")
                 return {"status": "failed", "error": "登录成功但未返回 access_token"}
-            self.set_token(token)
+            self.set_token(token, access_ticket=result.get("access_ticket") or "")
             with self._lock:
                 self._login_type = ""
                 self._mobile = ""
@@ -592,7 +624,7 @@ class EntAccount:
             token = r.get("access_token") or ""
             if not token:
                 return {"status": "failed", "error": "验证成功但未返回 access_token"}
-            self.set_token(token)
+            self.set_token(token, access_ticket=r.get("access_ticket") or "")
             with self._lock:
                 self._login_type = ""
                 self._mobile = mobile
@@ -674,6 +706,7 @@ class EntAccount:
             inst = (instance_id or self._meta.get("instance_id") or "").strip()
             mid = (machine_id or self._meta.get("machine_id") or "").strip()
         try:
+            origin_hint = ""
             if not inst:
                 r = self.list_desktops()
                 ds = r.get("desktops") or []
@@ -683,6 +716,7 @@ class EntAccount:
                     return {"ok": False, "error": r.get("error") or "账号下没有可用桌面"}
                 inst = ds[0].get("instance_id", "")
                 mid = ds[0].get("machine_id", "") or mid
+                origin_hint = str(ds[0].get("vendor") or "").strip()
                 if not inst:
                     with self._lock:
                         self._starting = False
@@ -691,6 +725,8 @@ class EntAccount:
                 self._meta["instance_id"] = inst
                 if mid:
                     self._meta["machine_id"] = mid
+                if origin_hint:
+                    self._meta["origin_company_code"] = origin_hint
                 self._meta["keepalive_interval"] = interval
                 self._meta["keepalive_desired"] = True
                 self._meta["updated_at"] = _now_iso()
@@ -826,7 +862,7 @@ class EntAccount:
                     mid2 = getattr(target, "machine_id", "") or mid
                     name2 = getattr(target, "machine_name", "") or ""
                     pool2 = getattr(target, "resource_pool_uid", "") or ""
-                    ds.operate_desktop(http, mid2, name2, "startup", pool2)
+                    ds.operate_desktop(http, mid2, name2, "available", pool2)
                     self.log("INFO", "自动开机请求已发送，等待桌面就绪…")
                 except Exception as e:
                     self.log("WARN", f"自动开机请求返回: {_err_text(e)[:160]}")
@@ -857,8 +893,276 @@ class EntAccount:
         self.log("WARN", f"自动恢复超时（{int(timeout)} 秒），桌面仍未就绪")
         return ""
 
+    def _detect_keepalive_mode(self, http, inst: str, mid: str) -> tuple[str, str]:
+        """判断该桌面走 Path B SPICE 会话保活还是 HTTP desktopUptime。"""
+        with self._lock:
+            origin = str(self._meta.get("origin_company_code") or "").strip()
+        if not origin:
+            try:
+                desktops = _ENT["desktop_list"].get_desktop_list(http)
+                target = None
+                for d in desktops or []:
+                    if d.instance_id == inst or (mid and d.machine_id == mid):
+                        target = d
+                        break
+                if target is not None:
+                    origin = str(getattr(target, "origin_company_code", "") or "").strip()
+                    with self._lock:
+                        changed = False
+                        if origin and origin != self._meta.get("origin_company_code"):
+                            self._meta["origin_company_code"] = origin
+                            changed = True
+                        if getattr(target, "machine_id", "") and target.machine_id != self._meta.get("machine_id"):
+                            self._meta["machine_id"] = target.machine_id
+                            changed = True
+                        if getattr(target, "machine_name", "") and target.machine_name != self._meta.get("machine_name"):
+                            self._meta["machine_name"] = target.machine_name
+                            changed = True
+                        if changed:
+                            self._meta["updated_at"] = _now_iso()
+                            self.mgr.save()
+            except Exception as e:
+                self.log("WARN", f"查询桌面厂商信息失败，暂按 HTTP 保活处理: {_err_text(e)[:160]}")
+        if _ent_pathb_enabled() and origin and origin.upper() in _ent_pathb_vendors():
+            return "path_b", origin
+        return "http-uptime", origin
+
+    def _pathb_data_dir(self) -> Path:
+        d = DATA_DIR / "ent_pathb" / self.id
+        rep = d / "reports"
+        rep.mkdir(parents=True, exist_ok=True)
+        for p in (d, rep):
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
+        return d
+
+    def _run_pathb_worker(self, acct_dir: Path, req: dict, stop_ev: threading.Event,
+                          timeout_s: float) -> tuple[dict | None, str]:
+        req_path = acct_dir / "request.json"
+        log_path = acct_dir / "worker.log"
+        _atomic_write_json(req_path, req)
+        try:
+            if log_path.is_file() and log_path.stat().st_size > 2_000_000:
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+                log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        cmd = [sys.executable, str(PANEL_ROOT / "ent_pathb_worker.py"), str(req_path)]
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        p = None
+        out = ""
+        timed_out = False
+        launch_err = ""
+        try:
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(f"\n--- {_now_iso()} Path B round ---\n")
+                lf.flush()
+                p = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=lf,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(acct_dir),
+                )
+                deadline = time.time() + timeout_s
+                while True:
+                    rc = p.poll()
+                    if rc is not None:
+                        break
+                    if stop_ev.is_set():
+                        try:
+                            p.terminate()
+                            p.wait(timeout=5)
+                        except Exception:
+                            try:
+                                p.kill()
+                                p.wait(timeout=3)
+                            except Exception:
+                                pass
+                        break
+                    if time.time() > deadline:
+                        timed_out = True
+                        try:
+                            p.kill()
+                            p.wait(timeout=3)
+                        except Exception:
+                            pass
+                        break
+                    time.sleep(0.25)
+                if p.stdout is not None:
+                    try:
+                        out = p.communicate(timeout=5)[0] or ""
+                    except Exception:
+                        out = ""
+        except Exception as e:
+            launch_err = f"Path B worker 启动失败: {type(e).__name__}: {_err_text(e)}"
+        finally:
+            try:
+                req_path.unlink()
+            except OSError:
+                pass
+        if stop_ev.is_set():
+            return None, "stopped"
+        if timed_out:
+            return None, f"Path B 单轮超时（{int(timeout_s)}s）"
+        parsed = None
+        for line in reversed((out or "").splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and "ok" in obj:
+                    parsed = obj
+                    break
+            except Exception:
+                continue
+        if parsed is None:
+            tail = ""
+            try:
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = " | ".join(lines[-2:])[:200]
+            except OSError:
+                pass
+            rc = p.returncode if p is not None else "?"
+            return None, launch_err or f"Path B worker 无有效结果(exit={rc}): {tail}"
+        return parsed, ""
+
+    def _ka_loop_pathb(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
+        acct_dir = self._pathb_data_dir()
+        cfg_path = acct_dir / "cloud_pc.json"
+        plain_path = acct_dir / "connectstr.plain"
+        out_dir = acct_dir / "reports"
+        heart = _ent_pathb_heart_seconds()
+        timeout_s = _ent_pathb_timeout_seconds()
+        with self._lock:
+            self._ka["mode"] = "path_b"
+        self.log(
+            "INFO",
+            f"Path B SPICE 会话保活就绪: 每轮真实桌面心跳 {heart:.0f}s，运行时长校验，间隔 {interval}s",
+        )
+        prev_uptime_sec = None
+        retry_now = False
+        relogin_done = False
+        while not stop_ev.is_set():
+            if not retry_now:
+                relogin_done = False
+                try:
+                    self._refresh_token_if_needed(interval)
+                except Exception as e:
+                    self.log("WARN", f"token 自动刷新检查失败: {_err_text(e)}")
+                with self._lock:
+                    self._ka["rounds"] = int(self._ka.get("rounds") or 0) + 1
+                    rnd = self._ka["rounds"]
+            else:
+                with self._lock:
+                    rnd = int(self._ka.get("rounds") or 0)
+            retry_now = False
+            with self._lock:
+                token = str(self._meta.get("access_token") or "").strip()
+                device_uid = str(self._meta.get("device_uid") or "")
+                machine_name = str(self._meta.get("machine_name") or "")
+                mid_now = str(self._meta.get("machine_id") or mid or "")
+            if not token or not mid_now:
+                err = "未登录或缺少 machine_id，无法执行 Path B"
+                with self._lock:
+                    self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
+                    self._ka.update({"last_error": err, "health": "error"})
+                self.log("WARN", f"[{rnd}] {err}")
+                _ka_stats_record("failure", self._ka_stats_account(), err)
+                if stop_ev.wait(interval):
+                    break
+                continue
+
+            req = {
+                "token": token,
+                "device_uid": device_uid,
+                "instance_id": inst,
+                "machine_id": mid_now,
+                "machine_name": machine_name,
+                "username": str(self._meta.get("username") or ""),
+                "plain_path": str(plain_path),
+                "cfg_path": str(cfg_path),
+                "out_dir": str(out_dir),
+                "heart_listen": heart,
+            }
+            res, run_err = self._run_pathb_worker(acct_dir, req, stop_ev, timeout_s)
+            if stop_ev.is_set():
+                break
+            if res and res.get("ok"):
+                uptime = str(res.get("last_uptime") or "")
+                status = str(res.get("status") or "")
+                changed = False
+                with self._lock:
+                    for k in ("cag_host", "cag_port", "csapip", "gateway_source"):
+                        v = str(res.get(k) or "").strip()
+                        if v and str(self._meta.get(k) or "") != v:
+                            self._meta[k] = v
+                            changed = True
+                    if changed:
+                        self._meta["updated_at"] = _now_iso()
+                if changed:
+                    self.mgr.save()
+                if uptime:
+                    prev_uptime_sec = self._track_uptime_change(prev_uptime_sec, uptime)
+                with self._lock:
+                    self._ka.update(
+                        {
+                            "last_uptime": uptime or self._ka.get("last_uptime") or "",
+                            "last_error": "",
+                            "consecutive_errors": 0,
+                            "last_success_at": _now_iso(),
+                            "health": "ok",
+                            "last_heart_ok": True,
+                        }
+                    )
+                self.log(
+                    "INFO",
+                    f"[{rnd}] Path B 保活成功: heart=True uptime={uptime or '-'} status={status or '-'}",
+                )
+                _ka_stats_record("success", self._ka_stats_account(), detail=uptime or "heart_ok")
+                if stop_ev.wait(interval):
+                    break
+                continue
+
+            err = run_err or str((res or {}).get("error") or "") or "Path B 心跳未收到"
+            err = err[:240]
+            if not relogin_done and _text_maybe_token_expired(err):
+                relogin_done = True
+                self.log("WARN", f"[{rnd}] Path B 失败: {err}，疑似 token 失效，尝试重新登录后立即重试")
+                tok = self.relogin()
+                if tok:
+                    self.log("INFO", "重新登录成功，立即重试 Path B 保活")
+                    retry_now = True
+                    continue
+                self.log("WARN", "重新登录失败，保留原登录态")
+            with self._lock:
+                self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
+                self._ka.update({"last_error": err, "health": "error", "last_heart_ok": False})
+            self.log("WARN", f"[{rnd}] Path B 保活失败: {err}")
+            _ka_stats_record("failure", self._ka_stats_account(), err)
+            if stop_ev.wait(interval):
+                break
+        with self._lock:
+            self._ka.update({"running": False, "health": "stopped"})
+        self.log("INFO", "保活已停止")
+
     def _ka_loop(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
         http = self.get_http()
+        mode, origin = self._detect_keepalive_mode(http, inst, mid)
+        with self._lock:
+            self._ka["mode"] = mode
+        if mode == "path_b":
+            self.log("INFO", f"桌面厂商 {origin}，启用 Path B SPICE 会话保活")
+            self._ka_loop_pathb(inst, mid, interval, stop_ev)
+            return
+        self.log("INFO", f"桌面厂商 {origin or '未知'}，使用 HTTP desktopUptime 保活")
         session = _ENT["desktop_session"].DesktopSession(http, inst, mid)
         prev_uptime_sec = None
 
