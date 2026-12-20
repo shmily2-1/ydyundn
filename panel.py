@@ -207,6 +207,26 @@ def _err_text(err) -> str:
     return getattr(err, "message", None) or str(err) or err.__class__.__name__
 
 
+def _ent_poweron_timeout_seconds() -> float:
+    try:
+        return max(10.0, float(os.environ.get("ECLOUD_ENT_POWERON_TIMEOUT", "180") or 180))
+    except (TypeError, ValueError):
+        return 180.0
+
+
+def _uptime_text_to_seconds(value) -> int:
+    s = str(value or "")
+    total = 0
+    for unit, mult in (("天", 86400), ("小时", 3600), ("分", 60), ("秒", 1)):
+        m = re.search(r"(\d+)\s*" + unit, s)
+        if m:
+            try:
+                total += int(m.group(1)) * mult
+            except ValueError:
+                pass
+    return total
+
+
 def _extract_cloud_users(info) -> list[dict]:
     """从 /user/getLoginUserInfo 响应中提取移动云账号用户名列表。"""
     users: list[dict] = []
@@ -747,9 +767,118 @@ class EntAccount:
                     self._meta["updated_at"] = _now_iso()
                     self.mgr.save()
 
+    def _track_uptime_change(self, prev_sec, uptime) -> int:
+        sec = _uptime_text_to_seconds(uptime)
+        if prev_sec is not None and sec > 0 and prev_sec > 120 and sec + 60 < prev_sec:
+            self.log(
+                "WARN",
+                f"检测到云桌面重启，运行时长重置: 之前约 {prev_sec // 3600}小时{(prev_sec % 3600) // 60}分"
+                f" -> 当前 {uptime}",
+            )
+        return sec if sec > 0 else prev_sec
+
+    def _recover_keepalive(self, http, session, inst: str, mid: str, stop_ev: threading.Event) -> str:
+        """保活异常时自动恢复：先短重试，再检查桌面是否关机并自动开机，最后轮询直到恢复。"""
+        for delay in (2, 5):
+            if stop_ev.wait(delay):
+                return ""
+            try:
+                up = session.report_uptime()
+                self.log("INFO", f"瞬时异常自动重试保活成功: {up}")
+                return str(up)
+            except Exception as e:
+                if _token_maybe_expired(e):
+                    return ""
+
+        ds = _ENT["desktop_list"]
+        target = None
+        try:
+            desktops = ds.get_desktop_list(http)
+            for d in desktops:
+                if d.instance_id == inst:
+                    target = d
+                    break
+        except Exception as e:
+            self.log("WARN", f"自动恢复: 获取桌面列表失败: {_err_text(e)}")
+        if target is not None:
+            with self._lock:
+                changed = False
+                if getattr(target, "machine_id", "") and target.machine_id != self._meta.get("machine_id"):
+                    self._meta["machine_id"] = target.machine_id
+                    changed = True
+                if getattr(target, "machine_name", "") and target.machine_name != self._meta.get("machine_name"):
+                    self._meta["machine_name"] = target.machine_name
+                    changed = True
+                if changed:
+                    self._meta["updated_at"] = _now_iso()
+                    self.mgr.save()
+            status = ""
+            try:
+                status = str((ds.get_desktop_status(http, [target]) or {}).get(inst, "") or "")
+            except Exception as e:
+                self.log("WARN", f"自动恢复: 查询桌面状态失败: {_err_text(e)}")
+            running_states = {"available", "running", "active", "on", "up", "started"}
+            if status and status.lower() in running_states:
+                self.log("INFO", f"自动恢复: 桌面状态为 {status}，未检测到关机，继续重试保活")
+            elif status:
+                self.log("WARN", f"检测到云桌面关机/不可用（状态: {status}），正在自动开机恢复…")
+                try:
+                    mid2 = getattr(target, "machine_id", "") or mid
+                    name2 = getattr(target, "machine_name", "") or ""
+                    pool2 = getattr(target, "resource_pool_uid", "") or ""
+                    ds.operate_desktop(http, mid2, name2, "startup", pool2)
+                    self.log("INFO", "自动开机请求已发送，等待桌面就绪…")
+                except Exception as e:
+                    self.log("WARN", f"自动开机请求返回: {_err_text(e)[:160]}")
+            else:
+                self.log("WARN", "自动恢复: 未获取到桌面状态，先继续重试保活，暂不执行开机")
+        else:
+            self.log("WARN", "自动恢复: 未找到目标桌面实例，继续重试保活")
+
+        timeout = _ent_poweron_timeout_seconds()
+        deadline = time.time() + timeout
+        attempt = 0
+        while not stop_ev.is_set() and time.time() < deadline:
+            attempt += 1
+            try:
+                up = session.report_uptime()
+                self.log("INFO", f"自动恢复成功（第 {attempt} 次探测）运行时长: {up}")
+                return str(up)
+            except Exception as e:
+                if _token_maybe_expired(e):
+                    return ""
+                if attempt == 1 or attempt % 3 == 0:
+                    self.log("INFO", f"等待桌面保活恢复…（第 {attempt} 次）: {_err_text(e)[:120]}")
+            wait_s = min(5.0, max(0.0, deadline - time.time()))
+            if wait_s <= 0:
+                break
+            if stop_ev.wait(wait_s):
+                break
+        self.log("WARN", f"自动恢复超时（{int(timeout)} 秒），桌面仍未就绪")
+        return ""
+
     def _ka_loop(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
         http = self.get_http()
         session = _ENT["desktop_session"].DesktopSession(http, inst, mid)
+        prev_uptime_sec = None
+
+        def _mark_success(uptime_text: str, prefix: str = "") -> None:
+            nonlocal prev_uptime_sec
+            prev_uptime_sec = self._track_uptime_change(prev_uptime_sec, uptime_text)
+            with self._lock:
+                self._ka.update(
+                    {
+                        "last_uptime": str(uptime_text),
+                        "last_error": "",
+                        "consecutive_errors": 0,
+                        "last_success_at": _now_iso(),
+                        "health": "ok",
+                    }
+                )
+            msg = f"{prefix} 保活成功: {uptime_text}" if prefix else f"保活成功: {uptime_text}"
+            self.log("INFO", msg)
+            _ka_stats_record("success", self._ka_stats_account(), detail=str(uptime_text))
+
         while not stop_ev.is_set():
             try:
                 self._refresh_token_if_needed(interval)
@@ -760,44 +889,33 @@ class EntAccount:
                 rnd = self._ka["rounds"]
             try:
                 uptime = session.report_uptime()
-                with self._lock:
-                    self._ka.update(
-                        {
-                            "last_uptime": str(uptime),
-                            "last_error": "",
-                            "consecutive_errors": 0,
-                            "last_success_at": _now_iso(),
-                            "health": "ok",
-                        }
-                    )
-                self.log("INFO", f"[{rnd}] 保活成功: {uptime}")
-                _ka_stats_record("success", self._ka_stats_account(), detail=str(uptime))
+                _mark_success(str(uptime), f"[{rnd}]")
             except Exception as e:
                 err = _err_text(e)
-                with self._lock:
-                    self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
-                    self._ka.update({"last_error": err, "health": "error"})
-                self.log("WARN", f"[{rnd}] 保活失败: {err}")
-                _ka_stats_record("failure", self._ka_stats_account(), err)
-                if _token_maybe_expired(e):
+                if not _token_maybe_expired(e):
+                    self.log("WARN", f"[{rnd}] 保活异常: {err}，尝试自动恢复…")
+                    rec = self._recover_keepalive(http, session, inst, mid, stop_ev)
+                    if rec:
+                        _mark_success(str(rec), f"[{rnd}] 自动恢复后")
+                        if stop_ev.wait(interval):
+                            break
+                        continue
+                    if stop_ev.is_set():
+                        break
+                    with self._lock:
+                        self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
+                        self._ka.update({"last_error": err, "health": "error"})
+                    self.log("WARN", f"[{rnd}] 保活失败: {err}（自动恢复未成功）")
+                    _ka_stats_record("failure", self._ka_stats_account(), err)
+                else:
+                    self.log("WARN", f"[{rnd}] 保活失败: {err}")
                     self.log("INFO", "token 可能失效，尝试重新登录...")
                     tok = self.relogin()
                     if tok:
                         self.log("INFO", "重新登录成功，立即重试保活")
                         try:
                             uptime = session.report_uptime()
-                            with self._lock:
-                                self._ka.update(
-                                    {
-                                        "last_uptime": str(uptime),
-                                        "last_error": "",
-                                        "consecutive_errors": 0,
-                                        "last_success_at": _now_iso(),
-                                        "health": "ok",
-                                    }
-                                )
-                            self.log("INFO", f"[{rnd}] 保活成功: {uptime}")
-                            _ka_stats_record("success", self._ka_stats_account(), detail=str(uptime))
+                            _mark_success(str(uptime), f"[{rnd}]")
                         except Exception as e2:
                             err2 = _err_text(e2)
                             with self._lock:
@@ -806,7 +924,11 @@ class EntAccount:
                             self.log("WARN", f"[{rnd}] 重新登录后重试保活失败: {err2}")
                             _ka_stats_record("failure", self._ka_stats_account(), err2)
                     else:
+                        with self._lock:
+                            self._ka["consecutive_errors"] = int(self._ka.get("consecutive_errors") or 0) + 1
+                            self._ka.update({"last_error": "重新登录失败（可能需短信验证）", "health": "error"})
                         self.log("ERROR", "重新登录失败（可能需短信验证）")
+                        _ka_stats_record("failure", self._ka_stats_account(), "重新登录失败")
             if stop_ev.wait(interval):
                 break
         with self._lock:
