@@ -81,6 +81,7 @@ class Endpoint:
     # 登录
     LOGIN_CHECK_USER_PASSWORD = "/login/verify"              # 密码登录 -> accessTicket
     LOGIN_GET_TOKEN           = "/login/verifyAccessTicket"  # ticket -> accessToken
+    RECORD_DEVICE_INFO        = "/login/recordDeviceInfo"    # 客户端登录会话登记 -> loginUid/intervalTime
     LOGIN_CHECK_MOBILE        = "/login/checkMobile"
     LOGIN_SEND_SMS            = "/login/sendVerifySms"
     LOGIN_VERIFY_SMS          = "/login/verifySms"

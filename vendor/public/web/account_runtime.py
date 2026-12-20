@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import config
 import device
 import desktop_list
 import desktop_session
@@ -219,6 +220,7 @@ class AccountRuntime:
         self.dir.mkdir(parents=True, exist_ok=True)
 
         self.config_path = self.dir / "cloud_pc.json"
+        self.session_state_path = self.dir / "client_session.json"
         self.plain_path = self.dir / "connectstr.plain"
         self.logs_path = self.dir / "logs.jsonl"
         self.out_dir = self.dir / "oracle_out"
@@ -228,8 +230,24 @@ class AccountRuntime:
         # Serializes relogin() only. Lock order is always _relogin_lock -> _lock
         # (relogin is never invoked while _lock is held), so no deadlock.
         self._relogin_lock = threading.Lock()
+        self._session_thread: threading.Thread | None = None
+        self._session_stop: threading.Event | None = None
         self._http: EcloudHttpUtil | None = None
         self._cfg: dict = self._load_cfg()
+        self._session_state: dict = self._load_session_state()
+        # Migrate client-session fields written into cloud_pc.json by an older build.
+        moved = False
+        for k in ("access_ticket", "login_uid", "client_login_uid", "session_report_interval", "session_last_report_at"):
+            if k in self._cfg:
+                if k not in self._session_state:
+                    self._session_state[k] = self._cfg.pop(k)
+                    moved = True
+                else:
+                    self._cfg.pop(k, None)
+                    moved = True
+        if moved:
+            self._save_session_state()
+            self._save_cfg()
         # login intermediate state (sms flow)
         self._username = str(self._cfg.get("username") or meta.get("username") or "")
         self._password = str(self._cfg.get("password") or "")
@@ -311,6 +329,40 @@ class AccountRuntime:
         with self._lock:
             self._cfg = dict(cfg)
             self._save_cfg()
+
+    def _load_session_state(self) -> dict:
+        try:
+            if self.session_state_path.is_file():
+                data = json.loads(self.session_state_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            log.warning("load session state %s failed: %s", self.session_state_path, e)
+        return {}
+
+    def _save_session_state(self) -> None:
+        with self._lock:
+            data = dict(self._session_state)
+            tmp = self.session_state_path.with_suffix(
+                f".{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                self.dir.mkdir(parents=True, exist_ok=True)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.session_state_path)
+                try:
+                    os.chmod(self.session_state_path, 0o600)
+                except OSError:
+                    pass
+            except Exception as e:
+                log.warning("save session state %s failed: %s", self.session_state_path, e)
+                try:
+                    if tmp.is_file():
+                        tmp.unlink()
+                except Exception:
+                    pass
 
     def _gateway_needs_refresh(self) -> bool:
         """#75fixy: weak/missing gateway must re-read customLoginParams."""
@@ -498,7 +550,7 @@ class AccountRuntime:
                         pass
             return self._http
 
-    def set_token(self, token: str) -> None:
+    def set_token(self, token: str, access_ticket: str = "") -> None:
         # #75fixaj: only persist non-empty str (block bool True from bad relogin)
         if not isinstance(token, str) or not token.strip():
             self.log(
@@ -510,6 +562,10 @@ class AccountRuntime:
         with self._lock:
             self._cfg["access_token"] = token
             self._save_cfg()
+            if isinstance(access_ticket, str) and access_ticket.strip():
+                self._session_state["access_ticket"] = access_ticket.strip()
+                self._session_state["updated_at"] = _now_iso()
+                self._save_session_state()
             http = self.get_http()
             try:
                 http.set_token(token)
@@ -518,6 +574,124 @@ class AccountRuntime:
                     http.access_token = token  # type: ignore[attr-defined]
                 except Exception:
                     pass
+
+    # ------------------------------------------------------------------ client session status
+    def _register_client_session(self, http: EcloudHttpUtil, token: str) -> tuple[str, int]:
+        """复刻官方客户端登录后的 recordDeviceInfo 会话登记。"""
+        client_login_uid = str(uuid.uuid4())
+        body = http.post(
+            config.Endpoint.RECORD_DEVICE_INFO,
+            {"accessToken": token, "clientLoginUid": client_login_uid},
+        )
+        login_uid = ""
+        interval = 300
+        if isinstance(body, dict):
+            login_uid = str(body.get("loginUid") or "").strip()
+            try:
+                interval = int(body.get("intervalTime") or 300)
+            except (TypeError, ValueError):
+                interval = 300
+        if not login_uid:
+            raise EcloudError({
+                "errorCode": "NO_LOGIN_UID",
+                "errorMessage": "recordDeviceInfo 未返回 loginUid",
+            })
+        interval = min(3600, max(30, interval))
+        with self._lock:
+            self._session_state["client_login_uid"] = client_login_uid
+            self._session_state["login_uid"] = login_uid
+            self._session_state["session_report_interval"] = interval
+            self._session_state["updated_at"] = _now_iso()
+            self._save_session_state()
+        return login_uid, interval
+
+    def _session_report_loop(self, stop_ev: threading.Event, token: str) -> None:
+        http = self.get_http()
+        login_uid = ""
+        interval = 300
+        registered = False
+        failures = 0
+        warn_logged = False
+        while not stop_ev.is_set():
+            with self._lock:
+                cur_token = str(self._cfg.get("access_token") or "").strip()
+            if not cur_token:
+                break
+            try:
+                if not login_uid or cur_token != token:
+                    token = cur_token
+                    login_uid, interval = self._register_client_session(http, token)
+                    registered = True
+                http.post(
+                    config.Endpoint.UPDATE_SESSION_STATUS,
+                    {"loginUid": login_uid, "loginStatus": "0", "connectList": []},
+                )
+                with self._lock:
+                    self._session_state["session_last_report_at"] = _now_iso()
+                    self._session_state["updated_at"] = _now_iso()
+                    self._save_session_state()
+                if registered:
+                    self.log(
+                        "INFO",
+                        f"客户端会话状态上报已启动: interval={interval}s",
+                        to_global=False,
+                    )
+                    registered = False
+                if warn_logged:
+                    self.log("INFO", "客户端会话状态上报已恢复", to_global=False)
+                    warn_logged = False
+                failures = 0
+            except Exception as e:
+                failures += 1
+                err = f"{type(e).__name__}: {str(getattr(e, 'message', e))[:120]}"
+                if failures >= 3 and not warn_logged:
+                    self.log(
+                        "WARN",
+                        f"客户端会话状态上报异常(连续{failures}次): {err}",
+                        to_global=False,
+                    )
+                    warn_logged = True
+                if stop_ev.wait(30):
+                    break
+                continue
+            if stop_ev.wait(interval):
+                break
+
+    def start_session_report(self) -> dict:
+        if not self._cfg.get("access_token"):
+            return {"ok": False, "error": "未登录"}
+        with self._lock:
+            old_t = self._session_thread
+            old_ev = self._session_stop
+            if old_t is not None and old_t.is_alive() and old_ev is not None and not old_ev.is_set():
+                return {"ok": True, "already": True}
+            ev = threading.Event()
+            token = str(self._cfg.get("access_token") or "").strip()
+            t = threading.Thread(
+                target=self._session_report_loop,
+                args=(ev, token),
+                daemon=True,
+                name=f"pub-session-{self.id}",
+            )
+            self._session_stop = ev
+            self._session_thread = t
+        t.start()
+        return {"ok": True}
+
+    def stop_session_report(self) -> None:
+        with self._lock:
+            ev = self._session_stop
+            t = self._session_thread
+            self._session_stop = None
+            self._session_thread = None
+        if ev is not None:
+            ev.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2)
+
+    def restart_session_report(self) -> dict:
+        self.stop_session_report()
+        return self.start_session_report()
 
     def clear_http(self) -> None:
         with self._lock:
@@ -721,9 +895,13 @@ class AccountRuntime:
 
             if result["status"] == login.LoginResult.SUCCESS:
                 token = result["access_token"]
-                self.set_token(token)
+                self.set_token(token, access_ticket=result.get("access_ticket") or "")
                 self._populate_cloud_user(http)
                 self.log("INFO", "登录成功", to_global=False)
+                try:
+                    self.restart_session_report()
+                except Exception as e:
+                    self.log("WARN", f"启动客户端会话状态上报失败: {e}", to_global=False)
                 aka = self._autostart_account_keepalive_after_login()
                 # #75fixaj: expose full access_token for relogin_fn consumers
                 # (UI still only sees truncated "token" field)
@@ -860,13 +1038,17 @@ class AccountRuntime:
 
         if r.get("status") == login.LoginResult.SUCCESS:
             token = r["access_token"]
-            self.set_token(token)
+            self.set_token(token, access_ticket=r.get("access_ticket") or "")
             self._populate_cloud_user(http)
             with self._lock:
                 self._login_code = None
                 self._login_type = ""
                 self._mobile = mobile
             self.log("INFO", "短信验证成功，已登录")
+            try:
+                self.restart_session_report()
+            except Exception as e:
+                self.log("WARN", f"启动客户端会话状态上报失败: {e}", to_global=False)
             aka = self._autostart_account_keepalive_after_login()
             # #75fixaj: expose full access_token for relogin_fn consumers
             out = {
@@ -1412,10 +1594,14 @@ class AccountRuntime:
         return {"ok": ok}
 
     def logout(self) -> dict:
+        self.stop_session_report()
         self.stop_keepalive()
         self.stop_account_keepalive()
         with self._lock:
             self._cfg.pop("access_token", None)
+            for k in ("access_ticket", "login_uid", "client_login_uid", "session_last_report_at"):
+                self._session_state.pop(k, None)
+            self._save_session_state()
             self._save_cfg()
             self._http = None
             self._login_type = ""
@@ -1568,7 +1754,14 @@ class AccountRegistry:
         for acc in accounts:
             try:
                 cfg = acc._cfg
-                if not cfg.get("keepalive_desired") or not cfg.get("access_token"):
+                if not cfg.get("access_token"):
+                    continue
+                # 0) 官方客户端同款登录会话状态上报（recordDeviceInfo/updateSessionStatus）
+                try:
+                    acc.start_session_report()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("resume session report failed for %s: %s", acc.id, e)
+                if not cfg.get("keepalive_desired"):
                     continue
                 # 1) 账号登录态保活（幂等：已在运行会返回 already）
                 try:
@@ -1642,6 +1835,10 @@ class AccountRegistry:
             acc = self._accounts.pop(account_id, None)
             if not acc:
                 return {"ok": False, "error": "账号不存在"}
+            try:
+                acc.stop_session_report()
+            except Exception:
+                pass
             try:
                 acc.stop_keepalive()
             except Exception:
