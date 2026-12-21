@@ -21,6 +21,7 @@
   (b) 登录后自动尝试拉取桌面列表获取 instanceId/machineId
 """
 import logging
+import re
 import time
 import uuid
 
@@ -55,7 +56,36 @@ class DesktopSession:
         resp = self.http.post(config.Endpoint.DESKTOP_UPTIME, {
             "instanceId": self.instance_id,
         })
-        uptime = resp if isinstance(resp, str) else str(resp)
+        if resp is None:
+            raise EcloudError({
+                "errorCode": "NO_UPTIME",
+                "errorMessage": "desktopUptime 未返回运行时长，桌面可能已关机",
+            })
+        if isinstance(resp, dict):
+            uptime = (
+                resp.get("uptime")
+                or resp.get("upTime")
+                or resp.get("runningTime")
+                or resp.get("duration")
+            )
+            if not uptime:
+                raise EcloudError({
+                    "errorCode": "NO_UPTIME",
+                    "errorMessage": f"desktopUptime 未返回运行时长: {str(resp)[:120]}",
+                })
+            uptime = str(uptime)
+        else:
+            uptime = str(resp).strip()
+        if not uptime or uptime.lower() in ("none", "null", "undefined"):
+            raise EcloudError({
+                "errorCode": "NO_UPTIME",
+                "errorMessage": "desktopUptime 未返回运行时长，桌面可能已关机",
+            })
+        if not re.search(r"\d+\s*(天|小时|分|秒)", uptime):
+            raise EcloudError({
+                "errorCode": "NO_UPTIME",
+                "errorMessage": f"desktopUptime 返回无效运行时长: {uptime[:80]}",
+            })
         log.info("桌面 %s 运行时长: %s", self.instance_id[:16], uptime)
         return uptime
 

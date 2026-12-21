@@ -210,9 +210,9 @@ def _err_text(err) -> str:
 
 def _ent_poweron_timeout_seconds() -> float:
     try:
-        return max(10.0, float(os.environ.get("ECLOUD_ENT_POWERON_TIMEOUT", "180") or 180))
+        return max(10.0, float(os.environ.get("ECLOUD_ENT_POWERON_TIMEOUT", "300") or 300))
     except (TypeError, ValueError):
-        return 180.0
+        return 300.0
 
 
 def _ent_pathb_enabled() -> bool:
@@ -242,6 +242,14 @@ def _ent_pathb_timeout_seconds() -> float:
 def _text_maybe_token_expired(text) -> bool:
     msg = str(text or "").lower()
     return any(h in msg for h in ["token", "失效", "未登录", "expire", "401", "授权", "过期"])
+
+
+def _is_no_uptime_error(err) -> bool:
+    code = str(getattr(err, "code", "") or "")
+    msg = _err_text(err)
+    return code == "NO_UPTIME" or any(
+        h in msg for h in ("未返回运行时长", "返回无效运行时长", "桌面可能已关机")
+    )
 
 
 def _uptime_text_to_seconds(value) -> int:
@@ -815,6 +823,7 @@ class EntAccount:
 
     def _recover_keepalive(self, http, session, inst: str, mid: str, stop_ev: threading.Event) -> str:
         """保活异常时自动恢复：先短重试，再检查桌面是否关机并自动开机，最后轮询直到恢复。"""
+        uptime_offline = False
         for delay in (2, 5):
             if stop_ev.wait(delay):
                 return ""
@@ -825,6 +834,8 @@ class EntAccount:
             except Exception as e:
                 if _token_maybe_expired(e):
                     return ""
+                if _is_no_uptime_error(e):
+                    uptime_offline = True
 
         ds = _ENT["desktop_list"]
         target = None
@@ -853,11 +864,8 @@ class EntAccount:
                 status = str((ds.get_desktop_status(http, [target]) or {}).get(inst, "") or "")
             except Exception as e:
                 self.log("WARN", f"自动恢复: 查询桌面状态失败: {_err_text(e)}")
-            running_states = {"available", "running", "active", "on", "up", "started"}
-            if status and status.lower() in running_states:
-                self.log("INFO", f"自动恢复: 桌面状态为 {status}，未检测到关机，继续重试保活")
-            elif status:
-                self.log("WARN", f"检测到云桌面关机/不可用（状态: {status}），正在自动开机恢复…")
+
+            def _power_on() -> None:
                 try:
                     mid2 = getattr(target, "machine_id", "") or mid
                     name2 = getattr(target, "machine_name", "") or ""
@@ -866,6 +874,19 @@ class EntAccount:
                     self.log("INFO", "自动开机请求已发送，等待桌面就绪…")
                 except Exception as e:
                     self.log("WARN", f"自动开机请求返回: {_err_text(e)[:160]}")
+
+            running_states = {"available", "running", "active", "on", "up", "started"}
+            powering_states = {"onavailable", "starting", "powering", "booting", "creating"}
+            if status and status.lower() in running_states:
+                self.log("INFO", f"自动恢复: 桌面状态为 {status}，未检测到关机，继续重试保活")
+            elif status and status.lower() in powering_states:
+                self.log("INFO", f"自动恢复: 桌面正在开机（状态: {status}），等待就绪…")
+            elif status:
+                self.log("WARN", f"检测到云桌面关机/不可用（状态: {status}），正在自动开机恢复…")
+                _power_on()
+            elif uptime_offline:
+                self.log("WARN", "检测到 desktopUptime 返回空（桌面已关机/不可用），未获取到桌面状态，仍尝试自动开机恢复…")
+                _power_on()
             else:
                 self.log("WARN", "自动恢复: 未获取到桌面状态，先继续重试保活，暂不执行开机")
         else:

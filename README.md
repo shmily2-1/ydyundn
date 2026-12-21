@@ -20,8 +20,8 @@
 - 日志自动清空：默认每 7 天清空一次全部账号日志，周期可自定义（1–365 天）
 - 保活间隔支持按分钟设置（最小 1 分钟）
 - 政企版登录态自动维护：token 临近有效期时提前主动刷新登录态，避免每 30 分钟因 token 过期产生一次失败记录；若仍遇到失效，则自动重新登录并立即重试保活作为兜底
-- 政企版桌面自动恢复：检测到桌面关机/不可用或保活异常时自动查询桌面状态，必要时调用开机接口（`operate=available`）自动开机并轮询恢复；同时记录桌面运行时长重置（重启/关机再开机）情况
-- 政企版 CMSSZTE 桌面 Path B 会话保活：对比官方客户端桌面连接流程，对 CMSSZTE 桌面使用真实 SPICE 桌面心跳 + 运行时长校验（`ent_pathb_worker.py` 独立子进程，按桌面 `customLoginParams` 自动选择区域 CAG，凭证/配置权限 600，按轮次自动签发/复用 connectStr）；ZTE 等其它厂商仍走 HTTP desktopUptime；登录时同步保存 accessTicket 供后续会话功能扩展
+- 政企版桌面自动恢复：检测到桌面关机/不可用或保活异常时自动查询桌面状态，必要时调用开机接口（`operate=available`）自动开机并轮询恢复（默认等待 300 秒，`ECLOUD_ENT_POWERON_TIMEOUT` 可调）；`desktopUptime` 返回空/`None`/无效值时按关机处理并触发自动开机；同时记录桌面运行时长重置（重启/关机再开机）情况
+- 政企版 CMSSZTE 桌面 Path B 会话保活：对比官方客户端桌面连接流程，对 CMSSZTE 桌面使用真实 SPICE 桌面心跳 + 运行时长校验（`ent_pathb_worker.py` 独立子进程，按桌面 `customLoginParams` 自动选择区域 CAG，凭证/配置权限 600，按轮次自动签发/复用 connectStr）；ZTE 等其它厂商走 HTTP desktopUptime，其中 ZTE 平台的原生桌面会话由官方 Windows 客户端 SDK 维持，Linux 面板无法模拟，约 24 小时无真实桌面会话会被平台关机，由上述空值检测 + 自动开机机制兜底恢复；登录时同步保存 accessTicket 供后续会话功能扩展
 - 公众版官方客户端会话对齐：登录/重登时保存 accessTicket；按官方客户端流程调用 `/login/recordDeviceInfo` 获取 loginUid 与上报周期（intervalTime），随后周期性调用 `/session/updateSessionStatus` 上报登录状态（loginStatus=0、connectList=[]）；会话状态单独保存在 `client_session.json`（权限 600），与 Path B 桌面保活、账号登录态保活并行，不覆盖 `cloud_pc.json`
 - 公众版账号保活网络异常自动修复：单个检测接口断连不打断整轮；遇到瞬时断连/超时按 2、5、10 秒自动重试，重试恢复不进入失败告警状态（`ECLOUD_ACCOUNT_KEEPALIVE_RETRY_DELAYS` 可调）
 - 白色主题，自适应布局
