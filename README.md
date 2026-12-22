@@ -21,7 +21,8 @@
 - 保活间隔支持按分钟设置（最小 1 分钟）
 - 政企版登录态自动维护：token 临近有效期时提前主动刷新登录态，避免每 30 分钟因 token 过期产生一次失败记录；若仍遇到失效，则自动重新登录并立即重试保活作为兜底
 - 政企版桌面自动恢复：检测到桌面关机/不可用或保活异常时自动查询桌面状态，必要时调用开机接口（`operate=available`）自动开机并轮询恢复（默认等待 300 秒，`ECLOUD_ENT_POWERON_TIMEOUT` 可调）；`desktopUptime` 返回空/`None`/无效值时按关机处理并触发自动开机；同时记录桌面运行时长重置（重启/关机再开机）情况
-- 政企版 CMSSZTE 桌面 Path B 会话保活：对比官方客户端桌面连接流程，对 CMSSZTE 桌面使用真实 SPICE 桌面心跳 + 运行时长校验（`ent_pathb_worker.py` 独立子进程，按桌面 `customLoginParams` 自动选择区域 CAG，凭证/配置权限 600，按轮次自动签发/复用 connectStr）；ZTE 等其它厂商走 HTTP desktopUptime，其中 ZTE 平台的原生桌面会话由官方 Windows 客户端 SDK 维持，Linux 面板无法模拟，约 24 小时无真实桌面会话会被平台关机，由上述空值检测 + 自动开机机制兜底恢复；登录时同步保存 accessTicket 供后续会话功能扩展
+- 政企版 CMSSZTE 桌面 Path B 会话保活：对比官方客户端桌面连接流程，对 CMSSZTE 桌面使用真实 SPICE 桌面心跳 + 运行时长校验（`ent_pathb_worker.py` 独立子进程，按桌面 `customLoginParams` 自动选择区域 CAG，凭证/配置权限 600，按轮次自动签发/复用 connectStr）
+- 政企版 ZTE 桌面真实会话保活：对 `originCompanyCode=ZTE` 的桌面自动启用 `zte_session` 模式（后续新添加的 ZTE 账号同样自动适配），由 `ent_zte_worker.py` 常驻子进程复刻官方客户端主会话链路：`customLoginParams` 发现 CAG/csapip → 明文 `connectStr` 签发 → TCP 178 字节 ZTEC 头 + 220 字节 auth（使用 `-p` 内层桌面端口）→ 同 socket TLS 1.3 → CAGMux 多路复用 → RAW SPICE 主链路 + 7 条子链路认证 → 21Hz 显示心跳与自动应答；面板每轮仍用 HTTP `desktopUptime` 校验运行时长/状态并负责关机自动开机，worker 异常会自动重启/重签；ZTE 协议模块收进 `vendor/zte/`（基于 MIT 开源的 1936-zero/cmcc-cloud-alive 纯 Python 实现并适配 173 实测参数）
 - 公众版官方客户端会话对齐：登录/重登时保存 accessTicket；按官方客户端流程调用 `/login/recordDeviceInfo` 获取 loginUid 与上报周期（intervalTime），随后周期性调用 `/session/updateSessionStatus` 上报登录状态（loginStatus=0、connectList=[]）；会话状态单独保存在 `client_session.json`（权限 600），与 Path B 桌面保活、账号登录态保活并行，不覆盖 `cloud_pc.json`
 - 公众版账号保活网络异常自动修复：单个检测接口断连不打断整轮；遇到瞬时断连/超时按 2、5、10 秒自动重试，重试恢复不进入失败告警状态（`ECLOUD_ACCOUNT_KEEPALIVE_RETRY_DELAYS` 可调）
 - 白色主题，自适应布局
@@ -32,6 +33,8 @@
 - `vendor/public/`：上游 [1936-zero/ecloud-cmsszte-alive](https://github.com/1936-zero/ecloud-cmsszte-alive)（MIT），以独立 systemd 服务运行在 `127.0.0.1:18081`，由面板代理访问；已适配短信设备信任回退与多账号卡片。
 - `vendor/enterprise/`：上游 [imHansiy/ecloud-cloudpc-keepalive](https://github.com/imHansiy/ecloud-cloudpc-keepalive)，面板进程内导入其 `login/desktop_list/desktop_session` 等模块实现多账号。
 - `ent_pathb_worker.py`：政企版 CMSSZTE 桌面的 Path B SPICE 保活单轮子进程（隔离 `vendor/public` 与 `vendor/enterprise` 同名模块，输入经 0600 临时文件传递）。
+- `ent_zte_worker.py` / `ent_zte_loop.py`：政企版 ZTE 桌面真实会话常驻 worker（CAG TLS 1.3 + CAGMux + RAW SPICE 主/子链路 + 21Hz 心跳）及面板守护循环（自动重启、日志与状态文件 0600）。
+- `vendor/zte/`：ZTE CAG/RAW SPICE 纯 Python 协议实现（MIT，见 `vendor/zte/LICENSE`）。
 - `templates/`、`static/`：统一单页前端。
 - `deploy/`：systemd 服务单元。
 
@@ -73,6 +76,12 @@ ECLOUD_ENT_PATHB=1
 ECLOUD_ENT_PATHB_VENDORS=CMSSZTE
 ECLOUD_ENT_PATHB_HEART=35
 ECLOUD_ENT_PATHB_TIMEOUT=300
+# 政企版 ZTE 真实会话（默认启用；=0 关闭回退 HTTP desktopUptime）
+ECLOUD_ENT_ZTE=1
+ECLOUD_ENT_ZTE_VENDORS=ZTE
+# ZTE 显示心跳频率与 CAG 建连超时（可选，默认 21Hz / 10s）
+ECLOUD_ENT_ZTE_HEARTBEAT_HZ=21
+ECLOUD_ENT_ZTE_DIAL_TIMEOUT=10
 ```
 
 `/opt/ecloud-panel/data/public.env`：
@@ -90,6 +99,7 @@ ECLOUD_DATA_DIR=/opt/ecloud-panel/data/public
   - 账号凭证：`public/web_accounts/`、`enterprise_accounts.json`（权限 600，请勿外传/提交 Git）
   - 公众版客户端会话：`public/web_accounts/<账号id>/client_session.json`（accessTicket、loginUid 等，权限 600，请勿外传/提交 Git）
   - 政企版 Path B 凭证：`ent_pathb/<账号id>/connectstr.plain`、`cloud_pc.json`（目录 700、文件 600，请勿外传/提交 Git）
+  - 政企版 ZTE 会话状态：`ent_zte/<账号id>/request.json`、`status.json`、`worker.log`（目录 700、文件 600，request 含 token 请勿外传/提交 Git）
   - 缓存：`desktop_info.json`、`card_order.json`、`ka_stats.json`、`expiry_state.json`
 - 面板使用管理密码登录；公网暴露建议配合 HTTPS 反向代理或限制来源 IP。
 - 保活状态持久化：`keepalive_desired` 为真时，服务重启后会自动恢复各账号保活。

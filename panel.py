@@ -239,6 +239,16 @@ def _ent_pathb_timeout_seconds() -> float:
         return 300.0
 
 
+def _ent_zte_enabled() -> bool:
+    raw = str(os.environ.get("ECLOUD_ENT_ZTE", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _ent_zte_vendors() -> set[str]:
+    raw = str(os.environ.get("ECLOUD_ENT_ZTE_VENDORS", "ZTE") or "ZTE")
+    return {s.strip().upper() for s in raw.split(",") if s.strip()}
+
+
 def _text_maybe_token_expired(text) -> bool:
     msg = str(text or "").lower()
     return any(h in msg for h in ["token", "失效", "未登录", "expire", "401", "授权", "过期"])
@@ -944,6 +954,8 @@ class EntAccount:
                             self.mgr.save()
             except Exception as e:
                 self.log("WARN", f"查询桌面厂商信息失败，暂按 HTTP 保活处理: {_err_text(e)[:160]}")
+        if _ent_zte_enabled() and origin and origin.upper() in _ent_zte_vendors():
+            return "zte_session", origin
         if _ent_pathb_enabled() and origin and origin.upper() in _ent_pathb_vendors():
             return "path_b", origin
         return "http-uptime", origin
@@ -1174,11 +1186,20 @@ class EntAccount:
             self._ka.update({"running": False, "health": "stopped"})
         self.log("INFO", "保活已停止")
 
+    def _ka_loop_zte(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
+        """ZTE 真实桌面会话常驻 worker 守护（实现在 ent_zte_loop.py）。"""
+        import ent_zte_loop
+        ent_zte_loop.run_zte_loop(self, inst, mid, interval, stop_ev)
+
     def _ka_loop(self, inst: str, mid: str, interval: int, stop_ev: threading.Event) -> None:
         http = self.get_http()
         mode, origin = self._detect_keepalive_mode(http, inst, mid)
         with self._lock:
             self._ka["mode"] = mode
+        if mode == "zte_session":
+            self.log("INFO", f"桌面厂商 {origin}，启用 ZTE 真实桌面会话保活")
+            self._ka_loop_zte(inst, mid, interval, stop_ev)
+            return
         if mode == "path_b":
             self.log("INFO", f"桌面厂商 {origin}，启用 Path B SPICE 会话保活")
             self._ka_loop_pathb(inst, mid, interval, stop_ev)
