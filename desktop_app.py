@@ -147,6 +147,21 @@ def _wait_public(port: int, timeout: float = 40.0) -> bool:
     return False
 
 
+def _write_pid_file(panel_port: int, public_port: int) -> Path:
+    """data\\panel.pid：主进程 PID + 实际端口，供 停止/状态 脚本使用。"""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    pid_file = DATA_DIR / "panel.pid"
+    import json as _json
+    pid_file.write_text(_json.dumps({
+        "pid": os.getpid(),
+        "panel_port": panel_port,
+        "public_port": public_port,
+        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "exe": str(Path(sys.executable).resolve()),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    return pid_file
+
+
 def main() -> None:
     args = sys.argv[1:]
     if args and args[0] == "--public-backend":
@@ -157,12 +172,17 @@ def main() -> None:
             raise SystemExit(2)
         raise SystemExit(run_worker(args[1], args[2]))
 
+    no_browser = "--no-browser" in args
+    quiet = "--quiet" in args
+    args = [a for a in args if a not in ("--no-browser", "--quiet")]
+
     _setup_paths()
-    print("=" * 56)
-    print("移动云电脑保活面板 · Windows 版")
-    print(f"程序目录: {APP_DIR}")
-    print(f"数据目录: {DATA_DIR}")
-    print("=" * 56)
+    if not quiet:
+        print("=" * 56)
+        print("移动云电脑保活面板 · Windows 版")
+        print(f"程序目录: {APP_DIR}")
+        print(f"数据目录: {DATA_DIR}")
+        print("=" * 56)
 
     if args and args[0] == "set-password":
         _bootstrap_env(PANEL_PORT, PUBLIC_PORT)
@@ -174,6 +194,16 @@ def main() -> None:
     public_port = _pick_port(PUBLIC_HOST, PUBLIC_PORT)
     _bootstrap_env(panel_port, public_port)
     os.environ["ECLOUD_PUBLIC_PORT"] = str(public_port)
+
+    pid_file = _write_pid_file(panel_port, public_port)
+
+    def _rm_pid() -> None:
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+
+    atexit.register(_rm_pid)
 
     pub_log_path = DATA_DIR / "public_backend.log"
     pub_log = open(pub_log_path, "a", encoding="utf-8")
@@ -211,14 +241,16 @@ def main() -> None:
             print("\n".join(tail))
         except Exception:
             pass
-        print("按回车退出…")
-        try:
-            input()
-        except EOFError:
-            pass
+        if not quiet:
+            print("按回车退出…")
+            try:
+                input()
+            except EOFError:
+                pass
         _cleanup()
         raise SystemExit(1)
-    print(f"[OK] 公众版后端已就绪: http://{PUBLIC_HOST}:{public_port}")
+    if not quiet:
+        print(f"[OK] 公众版后端已就绪: http://{PUBLIC_HOST}:{public_port}")
 
     import panel
 
@@ -232,8 +264,9 @@ def main() -> None:
             f"面板管理密码（首次运行自动生成，可随时在面板中修改）:\n{pw}\n",
             encoding="utf-8",
         )
-        print(f"[提示] 首次运行，已生成管理密码并保存到: {pw_file}")
-        print(f"[提示] 管理密码: {pw}")
+        if not quiet:
+            print(f"[提示] 首次运行，已生成管理密码并保存到: {pw_file}")
+            print(f"[提示] 管理密码: {pw}")
 
     os.chdir(str(BUNDLE_DIR))
     url = f"http://{PANEL_HOST}:{panel_port}"
@@ -246,12 +279,27 @@ def main() -> None:
             pass
 
     import threading
-    threading.Thread(target=open_browser, daemon=True).start()
-    print(f"[OK] 面板启动: {url}  （关闭本窗口即停止全部保活）")
+    if not no_browser:
+        threading.Thread(target=open_browser, daemon=True).start()
+    if not quiet:
+        print(f"[OK] 面板启动: {url}  （关闭本窗口即停止全部保活）")
+
+    import signal
+
+    def _sig_stop(signum, frame):  # noqa: ARG001
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, _sig_stop)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _sig_stop)
+    except (ValueError, OSError):
+        pass
     try:
         panel.main()
     except KeyboardInterrupt:
-        print("\n已退出。")
+        if not quiet:
+            print("\n已退出。")
     finally:
         _cleanup()
 

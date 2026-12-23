@@ -38,6 +38,7 @@
 - `templates/`、`static/`：统一单页前端。
 - `deploy/`：systemd 服务单元。
 - `desktop_app.py` / `packaging/windows.spec` / `packaging/README-win.txt`：Windows exe 版入口、PyInstaller 打包配置与使用说明。
+- `packaging/scripts/`：Windows 启动/停止/重启/打开/状态/开机自启脚本（GBK bat + VBS 无窗口启动器），打包时平铺进 exe 目录。
 
 ## Windows 版（Win10/11 exe）
 
@@ -45,6 +46,7 @@
 （公众版 + 政企版多账号、Path B / ZTE 真实会话保活、通知、统计）。
 
 - 发布包：GitHub Releases 的 `EcloudPanel-win64.zip`（或本地 `release/EcloudPanel-win64.zip`）
+- 控制脚本（exe 同目录）：`启动面板.bat`（后台无窗口启动）、`停止面板.bat`、`重启面板.bat`、`打开面板.bat`、`查看状态.bat`、`开机自启-开.bat` / `开机自启-关.bat`（登录自启计划任务）
 - 首次运行自动生成管理密码，保存在 exe 同级 `data\首次运行密码.txt`，浏览器自动打开 `http://127.0.0.1:8088`
 - 公众版后端作为子进程自动随主程序启动（仅监听 127.0.0.1，内部随机令牌）；关闭控制台窗口即停止全部保活
 - 账号数据/日志保存在 exe 同级 `data\`；端口占用时自动改用相邻端口

@@ -5,6 +5,7 @@
 产物：dist/EcloudPanel/EcloudPanel.exe（内含 Python 运行时，目标机无需安装 Python）
 """
 import os
+from pathlib import Path
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
@@ -16,6 +17,11 @@ datas = [
     (os.path.join(ROOT, "vendor", "public", "web", "templates"), os.path.join("vendor", "public", "web", "templates")),
     (os.path.join(ROOT, "vendor", "public", "web", "static"), os.path.join("vendor", "public", "web", "static")),
 ]
+
+# 控制脚本平铺到 exe 同目录（onedir 根）
+for _sp in sorted(Path(os.path.join(ROOT, "packaging", "scripts")).iterdir()):
+    if _sp.is_file():
+        datas.append((str(_sp), "."))
 
 hiddenimports = [
     "panel",
