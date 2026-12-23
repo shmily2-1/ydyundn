@@ -14,7 +14,14 @@ import os
 import tempfile
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+import sys as _sys
+
+# PyInstaller frozen: modules live in the PYZ archive, so __file__ points at a
+# path that does not exist on disk; datas are extracted under sys._MEIPASS.
+if getattr(_sys, "frozen", False):
+    _REPO_ROOT = Path(getattr(_sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "vendor" / "public"
+else:
+    _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Nest capture fallback if assets missing (dev trees)
 _NEST_PRE = _REPO_ROOT / "reports/r26_live/capture/t14_frame_templates_restored/pre"

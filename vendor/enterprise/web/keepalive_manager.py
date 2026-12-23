@@ -4,6 +4,8 @@
 用 threading.Event 实现可控启停，用 collections.deque 缓存最近日志供前端轮询。
 不改动 desktop_session.py 原有代码，而是直接调 DesktopSession.keepalive_once()。
 """
+from __future__ import annotations
+
 import threading
 import time
 import logging

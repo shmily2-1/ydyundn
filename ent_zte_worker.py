@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 PUBLIC_DIR = ROOT / "vendor" / "public"
 if str(PUBLIC_DIR) not in sys.path:
     sys.path.insert(0, str(PUBLIC_DIR))

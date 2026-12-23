@@ -104,8 +104,13 @@ def run_zte_loop(acct, inst: str, mid: str, interval: int, stop_ev) -> None:
             lf = open(log_path, "a", encoding="utf-8")
             lf.write(f"\n--- {P._now_iso()} ZTE worker start ---\n")
             lf.flush()
+            worker_cmd = (
+                [sys.executable, "--worker", "zte", str(req_path)]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, str(P.PANEL_ROOT / "ent_zte_worker.py"), str(req_path)]
+            )
             p = subprocess.Popen(
-                [sys.executable, str(P.PANEL_ROOT / "ent_zte_worker.py"), str(req_path)],
+                worker_cmd,
                 stdout=lf,
                 stderr=lf,
                 env=env,

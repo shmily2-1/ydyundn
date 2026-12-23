@@ -7,6 +7,8 @@
 
 响应也是 RSA 加密的 {"params": base64}，用私钥分块解密 (line 159-163)。
 """
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json

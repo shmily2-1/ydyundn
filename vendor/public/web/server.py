@@ -4,6 +4,8 @@ Flask Web UI 服务。
 提供 JSON API + 单页 HTML 前端，复用现有 login/desktop_list 模块。
 登录交互改为 API 驱动（不再用 input()）。
 """
+from __future__ import annotations
+
 import json
 import logging
 import os

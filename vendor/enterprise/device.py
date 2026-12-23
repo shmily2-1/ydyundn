@@ -11,6 +11,8 @@
     优先从配置读取，否则从 /etc/machine-id 派生。
   - 其余字段：给合理默认值即可，无需真实采集（服务端不校验）。
 """
+from __future__ import annotations
+
 import os
 import platform
 import socket

@@ -14,6 +14,8 @@
 
 若任何接口返回 token 失效错误，自动重新登录。
 """
+from __future__ import annotations
+
 import logging
 import time
 from dataclasses import dataclass

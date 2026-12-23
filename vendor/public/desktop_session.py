@@ -23,6 +23,8 @@
   (a) 从 cloud_pc.json 读取已保存的桌面凭证（用户从抓包/客户端提取）
   (b) 登录后自动尝试拉取桌面列表获取 instanceId/machineId
 """
+from __future__ import annotations
+
 import logging
 import time
 import uuid

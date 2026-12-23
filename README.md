@@ -37,8 +37,31 @@
 - `vendor/zte/`：ZTE CAG/RAW SPICE 纯 Python 协议实现（MIT，见 `vendor/zte/LICENSE`）。
 - `templates/`、`static/`：统一单页前端。
 - `deploy/`：systemd 服务单元。
+- `desktop_app.py` / `packaging/windows.spec` / `packaging/README-win.txt`：Windows exe 版入口、PyInstaller 打包配置与使用说明。
 
-## 部署
+## Windows 版（Win10/11 exe）
+
+免安装 Python 的桌面运行版：解压后双击 `EcloudPanel.exe` 即可，功能与服务器版一致
+（公众版 + 政企版多账号、Path B / ZTE 真实会话保活、通知、统计）。
+
+- 发布包：GitHub Releases 的 `EcloudPanel-win64.zip`（或本地 `release/EcloudPanel-win64.zip`）
+- 首次运行自动生成管理密码，保存在 exe 同级 `data\首次运行密码.txt`，浏览器自动打开 `http://127.0.0.1:8088`
+- 公众版后端作为子进程自动随主程序启动（仅监听 127.0.0.1，内部随机令牌）；关闭控制台窗口即停止全部保活
+- 账号数据/日志保存在 exe 同级 `data\`；端口占用时自动改用相邻端口
+- 命令行重置密码：`EcloudPanel.exe set-password <新密码>`
+
+自行构建（Windows x64，Python 3.8+）：
+
+```bat
+python -m venv .venv-win
+.venv-win\Scripts\pip install flask==2.0.3 werkzeug==2.0.3 jinja2==3.0.3 requests pycryptodome pyinstaller==5.13.2
+.venv-win\Scripts\pyinstaller packaging\windows.spec --noconfirm --distpath dist --workpath build-win
+```
+
+产物在 `dist\EcloudPanel\`（onedir，含 Python 运行时）。入口 `desktop_app.py`
+也支持源码直接运行：`python desktop_app.py`。
+
+## 部署（Linux 服务器）
 
 以部署到 `/opt/ecloud-panel` 为例：
 

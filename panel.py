@@ -982,7 +982,10 @@ class EntAccount:
                 log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         except OSError:
             pass
-        cmd = [sys.executable, str(PANEL_ROOT / "ent_pathb_worker.py"), str(req_path)]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--worker", "pathb", str(req_path)]
+        else:
+            cmd = [sys.executable, str(PANEL_ROOT / "ent_pathb_worker.py"), str(req_path)]
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         p = None

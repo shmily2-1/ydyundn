@@ -11,6 +11,8 @@
 保活只需 instanceId（desktopUptime 接口），ticket/machineConnect 只在模拟"新连接"时才需要，
 纯保活场景无需 ticket。
 """
+from __future__ import annotations
+
 import logging
 from dataclasses import dataclass, field
 

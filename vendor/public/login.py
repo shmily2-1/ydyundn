@@ -12,6 +12,8 @@
 verifyAccessTicket (line 448-480):
   POST /login/verifyAccessTicket {accessTicket} → accessToken
 """
+from __future__ import annotations
+
 import time
 import json
 
