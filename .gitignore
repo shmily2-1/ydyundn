@@ -15,11 +15,7 @@ cookie.txt
 vendor/public/data/ka_stats.json
 vendor/public/data/login_rate_limit.json
 
-# Local helpers / screenshots
-patch_*.py
-fix_alert_block.py
-ui_test.py
-upload_v2.py
+# Local screenshots / logs
 ui-*.png
 *.log
 .DS_Store
